@@ -88,7 +88,7 @@ class Attribution {
 public:
     Attribution(const Log& log, const Target& target, const fs::path& workdir, const Plan& plan,
                 const std::vector<Result>& results)
-        : log_(log), plan_(plan), image_(log), replayer_(log, target, workdir, "attribution") {
+        : log_(log), target_(target), workdir_(workdir), plan_(plan), image_(log) {
         for (std::size_t i = 0; i < results.size(); ++i) memo_.emplace(plan.jobs[i].hash, results[i]);
     }
 
@@ -113,8 +113,9 @@ private:
         ++lookups_;
         auto it = memo_.find(hash);
         if (it == memo_.end() || it->second.k_checked < state.k) {
+            if (!replayer_) replayer_.emplace(log_, target_, workdir_, "attribution");
             ++replays_;
-            it = memo_.insert_or_assign(hash, replayer_.replay(state)).first;
+            it = memo_.insert_or_assign(hash, replayer_->replay(state)).first;
             if (!it->second.error.empty()) throw Error("during attribution: " + it->second.error);
         }
         return std::any_of(it->second.violations.begin(), it->second.violations.end(), [&](const Violation& v) {
@@ -185,9 +186,11 @@ private:
     }
 
     const Log& log_;
+    const Target& target_;
+    const fs::path& workdir_;
     const Plan& plan_;
     DurableImage image_;
-    Replayer replayer_;
+    std::optional<Replayer> replayer_;  // attached only if a verdict is missing
     std::unordered_map<Digest128, Result, Digest128Hash> memo_;
     std::optional<Window> window_;
     std::vector<std::uint64_t> acked_;

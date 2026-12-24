@@ -102,8 +102,17 @@ sector_size=512
 ### 2.1 Loop devices and descriptors
 
 - **Attach:** `LOOP_CTL_GET_FREE`, open `/dev/loopN`, `LOOP_CONFIGURE` with `LO_FLAGS_AUTOCLEAR`. Another process can take the device between the first and last step, so on `EBUSY` restart from `LOOP_CTL_GET_FREE`: up to 100 tries, 1 to 10 ms jittered backoff, then exit 2.
-- **Hold:** AUTOCLEAR fires on last close. Keep the loop fd open until `mount(2)` or `dmsetup create` has returned and taken its own reference, then close it.
-- **Detach:** happens at `umount` or `dmsetup remove`. If udev/blkid has the device open, the kernel does not return `EBUSY`; it **defers** the detach to the last close (`loop_clr_fd`, 7.0). So wait until `/sys/block/loopN/loop/backing_file` is gone or names another file: up to 5 s, then exit 2.
+- **Hold, capture:** AUTOCLEAR fires on last close. Keep both loop fds open until `dmsetup create` has returned and taken its own references, then close them.
+- **Hold, explore:** each worker attaches one loop device at startup and keeps its fd open until it exits. Every state reuses it, so udev sees one attach and one detach per worker instead of one of each per state. AUTOCLEAR still detaches it if the worker is killed. Attribution replays in the controller use one more device, attached only if one is needed.
+- **Cache invalidation, explore.** While the fd is open, `umount(2)` is never the last close, so the kernel does not drop the device's page cache. A page left from the previous state would silently give a wrong verdict. Each state therefore starts with, in this order:
+  1. (the previous state is unmounted)
+  2. `ioctl(loop_fd, BLKFLSBUF, 0)`: write back and drop everything cached
+  3. empty the backing file (`FALLOC_FL_PUNCH_HOLE` over its whole length), then write the new non-zero extents
+  4. `ioctl(loop_fd, BLKFLSBUF, 0)`: drop anything read in between, e.g. by udev
+  5. `mount(2)`
+
+  `BLKFLSBUF` returns 0 even if it had to keep a page that something still references. So after each one, `cachestat(2)` on the loop fd must report 0 cached pages; otherwise retry for 1 s, then exit 2.
+- **Detach:** happens at the last close: `dmsetup remove` in capture, worker exit in explore. If udev/blkid has the device open, the kernel does not return `EBUSY`; it **defers** the detach to the last close (`loop_clr_fd`, 7.0). So wait until `/sys/block/loopN/loop/backing_file` is gone or names another file: up to 5 s, then exit 2.
 - **`umount` returning `EBUSY`** means a process still has a file open. Retry for 1 s, then exit 2. Never use `MNT_DETACH`; it would hide the leak.
 - **Close-on-exec:** every descriptor is created with it (`O_CLOEXEC`, `SOCK_CLOEXEC`, `pipe2`, `accept4`, `F_DUPFD_CLOEXEC`, `MFD_CLOEXEC`, `EPOLL_CLOEXEC`). The one exception is the target's `POWERCUT_ACK_FD`, cleared in the child after `fork`.
 
@@ -209,14 +218,12 @@ Per worker process (§2.2; default `min(nproc, 8)`), each in its own namespace: 
 Nothing is sent to a worker. The state list and parsed index are inherited copy-on-write at `fork`; write payloads stay in one shared read-only mapping of `log.img`. Workers claim 4 consecutive states at a time from a shared atomic counter and stream verdicts back over a pipe each.
 
 1. Hold `D(k)` in memory and advance it as `k` increases.
-2. Write the non-zero extents of `D(k)` plus the state delta into a fresh sparse file of `data_size_bytes` on tmpfs.
-3. Loop-attach it (§2.1) with the capture's sector size; `mount(2)` ext4 `noatime`, so the kernel replays the journal; close the loop fd.
+2. Put the state on the worker's loop device: a sparse tmpfs file of `data_size_bytes`, attached at worker startup with the capture's sector size. Flush, empty the file, write the non-zero extents of `D(k)` plus the state delta, flush (§2.1).
+3. `mount(2)` ext4 `noatime`, so the kernel replays the journal.
 4. Run target `check` with a 30 s timeout; on timeout, kill its process group and reap it.
-5. Read `/sys/fs/ext4/loopN/errors_count`; unmount; wait for detach; delete the file.
+5. Read `/sys/fs/ext4/loopN/errors_count`; unmount.
 
-Full rewrite is chosen over `dm-snapshot`: the allocated part of a 64 MiB ext4 image is small, and a snapshot adds a dm create/remove per state. Revisit if images exceed 1 GiB. Throughput: 20 states/s per worker *(budget)*; measured with 4 workers in the Lima VM, 56 to 76 per worker when states pass and 43 to 47 on the mutants where most states fail.
-
-**Known cost: udev.** Waiting for detach is about half of the time per state. In about 20% of states udev still has the loop device open at unmount, so the detach waits for it, 39 ms on average. udevd handles the attach and detach events more slowly than explore produces them, so its queue grows during a run and it keeps one CPU busy for minutes afterwards.
+Full rewrite is chosen over `dm-snapshot`: the allocated part of a 64 MiB ext4 image is small, and a snapshot adds a dm create/remove per state. Revisit if images exceed 1 GiB. Throughput: 20 states/s per worker *(budget)*; measured with 4 workers in the Lima VM, about 150 to 235 per worker when states pass and 110 to 140 on the mutants where most states fail. Attaching a loop device per state instead was 2 to 3 times slower: udevd could not keep up with the events, and unmounts waited for it.
 
 **Memory.** Before exploring, require free tmpfs of at least `(jobs + 1) * data_size_bytes` (320 MiB for 4 jobs), else exit 2. A full tmpfs would surface as ext4 I/O errors and look like an `fs` violation. Measured over 12 calibration captures: `data.img` 8 to 9 MiB, `log.img` 9 to 13 MiB allocated.
 
@@ -297,7 +304,7 @@ Text, one `key=value` per line, in this order; `complete=1` is last, so a trunca
 powercut_report=1
 sector_size= entries= flushes= acks= crash_points=          (flushes and acks: between begin and end)
 candidates= candidates.torn= unique_images= replayed= attribution_lookups= attribution_replays= attribution_ms= capped= state_digest=
-jobs= explore_ms= avg_us.<phase>=                          (write, attach, mount, check, umount, detach, free, hash)
+jobs= explore_ms= avg_us.<phase>=                          (flush, write, mount, check, umount, hash)
 violations.total= violations.durability= violations.atomicity= violations.integrity= violations.fs=
 errors.checker=
 info.<key>.max=
@@ -336,5 +343,7 @@ Run from the repo on macOS:
 limactl shell linux-lab -- make selftest     # checker self-tests, no root
 limactl shell linux-lab -- make verify       # everything; uses sudo for the test step only
 ```
+
+Kernel: 6.5 or later, for `cachestat(2)` (§2.1).
 
 Packages: `clang` or `g++`, `cmake`, `ninja-build`, `make`, `libsqlite3-dev`, `dmsetup`, `e2fsprogs`, `util-linux`, `kmod`.

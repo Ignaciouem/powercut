@@ -16,11 +16,6 @@ constexpr std::uint64_t kDataSize = 64ULL << 20;
 constexpr std::uint64_t kLogSize = 1ULL << 30;
 constexpr milliseconds kPhaseTimeout{600'000};
 
-void create_sparse(const fs::path& path, std::uint64_t size) {
-    const Fd fd = open_or_throw(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-    if (::ftruncate(fd.get(), static_cast<off_t>(size)) != 0) fail_errno("ftruncate " + path.string());
-}
-
 void require_ok(const Outcome& r, const std::string& what) {
     if (!r.ok()) throw Error(what + " " + r.describe() + "\n" + r.output);
 }

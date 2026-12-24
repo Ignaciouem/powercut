@@ -26,8 +26,11 @@ public:
 
     const std::string& device() const { return device_; }  // /dev/loopN
     std::string name() const { return device_.substr(5); }
-    // AUTOCLEAR detaches on last close. Call this once a mount or dm table holds the device.
+    // AUTOCLEAR detaches on last close. Call this once a dm table holds the device.
     void release_fd() { fd_.reset(); }
+    // Writes back and drops every cached page, and proves it. Needed between two uses of a device
+    // that stays open, because only its last close would drop them (SPEC §2.1).
+    void drop_cache() const;
     void detach();  // drops our reference and waits for the kernel to detach
 
 private:

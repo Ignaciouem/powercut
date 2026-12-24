@@ -118,7 +118,7 @@ int materialize(const Options& o) {
     DurableImage image(log);
     image.move_to(state.k);
     const DurableImage::Overlay overlay(image, state);
-    image.write_to(*o.out);
+    image.write_to(create_sparse(*o.out, log.data_size()).get());
     return kExitClean;
 }
 

@@ -66,7 +66,7 @@ public:
         std::vector<std::uint8_t> saved_;
     };
 
-    void write_to(const fs::path& path) const;  // new sparse file of the device's size
+    void write_to(int fd) const;  // a file of the device's size that is all zero
 
     // SHA-256 of the first `bytes` bytes; everything after them is zero. Stopping at the last
     // non-zero 4 KiB block matters: the free space behind it is most of the device.

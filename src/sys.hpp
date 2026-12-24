@@ -69,6 +69,7 @@ private:
 };
 
 Fd open_or_throw(const fs::path& path, int flags, mode_t mode = 0);
+Fd create_sparse(const fs::path& path, std::uint64_t size);  // all zero; replaces an existing file
 void write_all(int fd, const void* data, std::size_t len);
 void pwrite_all(int fd, const void* data, std::size_t len, std::uint64_t offset);
 void write_file(const fs::path& path, std::string_view content);

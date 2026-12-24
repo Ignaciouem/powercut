@@ -9,13 +9,16 @@
 
 #include <fcntl.h>
 #include <linux/dm-ioctl.h>
+#include <linux/fs.h>
 #include <linux/loop.h>
 #include <linux/magic.h>
+#include <linux/mman.h>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -29,6 +32,7 @@ namespace {
 constexpr int kAttachTries = 100;
 constexpr milliseconds kDetachTimeout{5000};
 constexpr milliseconds kUnmountTimeout{1000};
+constexpr milliseconds kDropCacheTimeout{1000};
 constexpr const char* kDevicePrefix = "powercut-";
 
 template <typename Action>
@@ -95,6 +99,21 @@ Loop::Loop(Loop&& o) noexcept
 
 Loop::~Loop() {
     in_destructor([&] { detach(); });
+}
+
+void Loop::drop_cache() const {
+    const auto deadline = Clock::now() + kDropCacheTimeout;
+    while (true) {
+        if (::ioctl(fd_.get(), BLKFLSBUF, 0) != 0) fail_errno("BLKFLSBUF " + device_);
+        // The ioctl succeeds even if it had to skip a page that is in use, e.g. by udev reading it.
+        cachestat_range whole{0, 0};
+        struct cachestat cached {};
+        if (::syscall(SYS_cachestat, fd_.get(), &whole, &cached, 0) != 0) fail_errno("cachestat " + device_);
+        if (cached.nr_cache == 0) return;
+        if (Clock::now() > deadline)
+            throw Error(device_ + " still has " + std::to_string(cached.nr_cache) + " cached pages after BLKFLSBUF");
+        sleep_for(milliseconds(1), Wait::interruptible);
+    }
 }
 
 void Loop::detach() {

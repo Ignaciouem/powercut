@@ -29,6 +29,7 @@ An unacked operation may be present or absent. Both are legal.
 | E7 | No process, mount, dm device, loop device or workdir survives exit or a signal; no mount is ever visible outside powercut's namespace | G12 |
 | E8 | Every violation is explained: by a minimal dropped/torn set or by `late`, never both or neither | G6 to G8 |
 | E9 | `explore` and `materialize` need only `log.img` and `capture.meta` | G1, G3, G4 |
+| E10 | Nothing cached from one state reaches the next: the loop device has 0 cached pages before the image is replaced and before it is mounted | checked at run time for every state (SPEC §2.1); exit 2 |
 
 ## Gates
 
@@ -37,6 +38,7 @@ Every calibration gate except G0 and G12 runs at sector sizes 512 and 4096.
 | Gate | ctest name | Pass condition |
 |---|---|---|
 | S1 | `selftest.mini_wal`, `selftest.sqlite_wal` | The checkers accept undamaged state and reject each kind of damage with the right class. All mutants pass when there is **no** crash. Needs neither root nor powercut |
+| S2 | `selftest.parser` | 18 cases at each sector size: mark length limits, sector overflow, FUA overlap (A2), and all-zero writes hashing like unwritten sectors. No root. Its logs are synthetic, so it tests arithmetic only and is no evidence about what the kernel writes; that is G1 and G2, on real captures |
 | G0 | `calibrate.preflight` | Root; `log-writes` dm target available; required tools present; `/tmp/powercut` is on tmpfs |
 | G1 | `calibrate.replay_identity` | `capture.meta` matches the device; `materialize --full` equals `data.img`, compared by the test with `data.img` moved out of powercut's reach |
 | G2 | `calibrate.log_reject` | Each of 9 corruptions of a real capture exits 2 (7 in the log, including a write past the end of the device; 2 in `capture.meta`); the restored capture is accepted |

@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "block.hpp"
 #include "capture.hpp"
 #include "image.hpp"
 
@@ -20,9 +21,8 @@ struct Violation {
     std::string text;
 };
 
-enum class Phase : std::size_t { write, attach, mount, check, umount, detach, free, hash };
-inline constexpr std::array<const char*, 8> kPhaseNames{"write",  "attach", "mount", "check",
-                                                        "umount", "detach", "free",  "hash"};
+enum class Phase : std::size_t { flush, write, mount, check, umount, hash };
+inline constexpr std::array<const char*, 6> kPhaseNames{"flush", "write", "mount", "check", "umount", "hash"};
 
 struct Timings {  // microseconds
     std::array<std::uint64_t, kPhaseNames.size()> us{};
@@ -42,25 +42,37 @@ struct Result {
     Timings timings;
 };
 
+// Owns one loop device and reuses it for every state (SPEC §2.1).
 class Replayer {
 public:
     // Files are named after `tag` inside workdir. The caller is in a private mount namespace.
     Replayer(const Log& log, const Target& target, const fs::path& workdir, const std::string& tag);
-    ~Replayer();
     Replayer(const Replayer&) = delete;
     Replayer& operator=(const Replayer&) = delete;
 
     Result replay(const State& state);
 
 private:
+    // A path removed on destruction. Not recursive: never deletes inside a mounted image.
+    struct Scratch {
+        fs::path path;
+        ~Scratch() {
+            std::error_code ignored;
+            fs::remove(path, ignored);
+        }
+    };
+
     void judge(Result& result);
     void run_check(Result& result);
 
     const Log& log_;
     const Target& target_;
-    fs::path workdir_, backing_, mountpoint_, acked_;
+    fs::path workdir_;
+    Scratch backing_, mountpoint_, acked_;
     DurableImage image_;
     std::optional<std::uint32_t> acked_k_;
+    Fd file_;    // the backing file
+    Loop loop_;  // declared last: detached before the files go
 };
 
 }  // namespace powercut

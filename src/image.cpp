@@ -127,14 +127,12 @@ DurableImage::Overlay::~Overlay() {
         std::memcpy(image_.data_ + sectors_[i] * ss, saved_.data() + i * ss, ss);
 }
 
-void DurableImage::write_to(const fs::path& path) const {
-    const Fd fd = open_or_throw(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+void DurableImage::write_to(int fd) const {
     const std::uint64_t size = log_.data_size();
-    if (::ftruncate(fd.get(), static_cast<off_t>(size)) != 0) fail_errno("ftruncate " + path.string());
     std::uint64_t start = 0;  // pending run of non-zero blocks [start, end)
     std::uint64_t end = 0;
     const auto flush = [&] {
-        if (end > start) pwrite_all(fd.get(), data_ + start, end - start, start);
+        if (end > start) pwrite_all(fd, data_ + start, end - start, start);
     };
     for (std::size_t b = 0; b < touched_.size(); ++b) {
         const std::uint64_t at = b * kBlock;

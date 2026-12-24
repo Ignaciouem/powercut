@@ -140,6 +140,12 @@ Fd open_or_throw(const fs::path& path, int flags, mode_t mode) {
     return fd;
 }
 
+Fd create_sparse(const fs::path& path, std::uint64_t size) {
+    Fd fd = open_or_throw(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (::ftruncate(fd.get(), static_cast<off_t>(size)) != 0) fail_errno("ftruncate " + path.string());
+    return fd;
+}
+
 void write_all(int fd, const void* data, std::size_t len) {
     const auto* p = static_cast<const char*>(data);
     while (len > 0) {

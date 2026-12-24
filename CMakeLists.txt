@@ -19,14 +19,13 @@ add_compile_definitions(_GNU_SOURCE _FILE_OFFSET_BITS=64)
 
 find_package(SQLite3 REQUIRED)
 
-# --- powercut: absent until the design is approved; calibration is RED meanwhile.
+# --- powercut. Everything but main() is a library, so the parser self-test runs the same objects.
 file(GLOB POWERCUT_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*.cpp")
-set(POWERCUT_BIN "${PROJECT_BINARY_DIR}/powercut")
-if(POWERCUT_SOURCES)
-  add_executable(powercut ${POWERCUT_SOURCES})
-else()
-  message(WARNING "src/ is empty: every powercut calibration gate will FAIL")
-endif()
+list(REMOVE_ITEM POWERCUT_SOURCES "${PROJECT_SOURCE_DIR}/src/main.cpp")
+add_library(powercut_core STATIC ${POWERCUT_SOURCES})
+target_include_directories(powercut_core PUBLIC src)
+add_executable(powercut src/main.cpp)
+target_link_libraries(powercut PRIVATE powercut_core)
 
 # --- Calibration targets
 add_executable(mini_wal targets/mini_wal.cpp)
@@ -36,6 +35,8 @@ target_link_libraries(sqlite_wal PRIVATE SQLite::SQLite3)
 # --- Harness
 add_executable(checker_selftest tests/checker_selftest.cpp)
 target_link_libraries(checker_selftest PRIVATE SQLite::SQLite3)
+add_executable(parser_selftest tests/parser_selftest.cpp)
+target_link_libraries(parser_selftest PRIVATE powercut_core)
 add_executable(calibrate tests/calibrate.cpp)
 
 enable_testing()
@@ -44,12 +45,14 @@ foreach(t mini_wal sqlite_wal)
   add_test(NAME selftest.${t} COMMAND checker_selftest ${t} $<TARGET_FILE:${t}>)
   set_tests_properties(selftest.${t} PROPERTIES LABELS selftest TIMEOUT 120)
 endforeach()
+add_test(NAME selftest.parser COMMAND parser_selftest)
+set_tests_properties(selftest.parser PROPERTIES LABELS selftest TIMEOUT 120)
 
 # One gate at a time: each powercut runs its own pool of worker processes, and /tmp is a
 # 2 GiB tmpfs. RUN_SERIAL already excludes every other test; the lock names the resource.
 function(add_gate name gate sector)
   add_test(NAME calibrate.${name}
-    COMMAND calibrate ${gate} ${POWERCUT_BIN}
+    COMMAND calibrate ${gate} $<TARGET_FILE:powercut>
             $<TARGET_FILE:mini_wal> $<TARGET_FILE:sqlite_wal> ${sector})
   set_tests_properties(calibrate.${name} PROPERTIES
     LABELS calibration RUN_SERIAL TRUE RESOURCE_LOCK powercut_dm TIMEOUT 1800)
