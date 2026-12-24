@@ -12,6 +12,7 @@ namespace powercut {
 namespace {
 
 constexpr milliseconds kCheckTimeout{30'000};
+constexpr milliseconds kFsckTimeout{60'000};
 constexpr int kCheckPass = 0;
 constexpr int kCheckViolation = 10;
 
@@ -27,77 +28,83 @@ private:
     Clock::time_point last_ = Clock::now();
 };
 
-// What ext4 returns for an image it judges damaged. Anything else is our environment.
-bool means_damaged(int error) {
-    return error == EUCLEAN || error == EBADMSG || error == EINVAL || error == EIO;
-}
-
 }  // namespace
 
-Replayer::Replayer(const Log& log, const Target& target, const fs::path& workdir, const std::string& tag)
-    : log_(log), target_(target), workdir_(workdir), backing_{workdir / (tag + ".img")},
-      mountpoint_{workdir / (tag + ".mnt")}, acked_{workdir / (tag + ".acked")}, image_(log),
-      file_(create_sparse(backing_.path, log.data_size())), loop_(Loop::attach(backing_.path, log.sector_size())) {
+Violation Result::verdict() const {
+    Violation v = violations.front();
+    for (const Violation& other : violations)
+        if (other.cls == v.cls && other.id && (!v.id || *other.id < *v.id)) v.id = other.id;
+    return v;
+}
+
+std::string acked_file(const std::vector<std::uint64_t>& ids) {
+    std::string text;
+    for (const auto id : ids) text += std::to_string(id) + '\n';
+    return text;
+}
+
+// --- Sandbox -------------------------------------------------------------------------------
+
+Sandbox::Sandbox(const Filesystem& type, std::uint64_t data_size, std::uint32_t sector_size, const Checker& checker,
+                 const fs::path& workdir, const std::string& tag)
+    : type_(type), data_size_(data_size), checker_(checker), workdir_(workdir), backing_{workdir / (tag + ".img")},
+      mountpoint_{workdir / (tag + ".mnt")}, acked_{workdir / (tag + ".acked")},
+      file_(create_sparse(backing_.path, data_size)), loop_(Loop::attach(backing_.path, sector_size)) {
     fs::create_directory(mountpoint_.path);
 }
 
-Result Replayer::replay(const State& state) {
+Result Sandbox::judge(const std::string& acked, const std::function<void(int)>& fill) {
     Result result;
-    result.k_checked = state.k;
     // The device still caches the previous state. Drop that before replacing the file under it, and
     // again afterwards in case something read the device in between.
     Stopwatch watch;
     loop_.drop_cache();
     result.timings[Phase::flush] = watch.lap();
-    image_.move_to(state.k);
-    const DurableImage::Overlay overlay(image_, state);
-    if (::fallocate(file_.get(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(log_.data_size())) != 0)
+    if (::fallocate(file_.get(), FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(data_size_)) != 0)
         fail_errno("empty " + backing_.path.string());
-    image_.write_to(file_.get());
-    if (acked_k_ != state.k) {
-        std::string ids;
-        for (const auto id : log_.acks_before(state.k)) ids += std::to_string(id) + '\n';
-        write_file(acked_.path, ids);
-        acked_k_ = state.k;
+    fill(file_.get());
+    if (acked_content_ != acked) {
+        write_file(acked_.path, acked);
+        acked_content_ = acked;
     }
     result.timings[Phase::write] = watch.lap();
     loop_.drop_cache();
     result.timings[Phase::flush] += watch.lap();
 
-    judge(result);
-    watch.lap();
-    if (!result.violations.empty()) result.sum = image_.sum();
-    result.timings[Phase::hash] = watch.lap();
+    if (const std::string damage = recover(result); !damage.empty()) {
+        // A full tmpfs looks like a damaged filesystem. Do not blame the filesystem for it.
+        if (free_bytes(workdir_) < kHeadroom) throw Error("out of space in " + workdir_.string());
+        result.violations.insert(result.violations.begin(), {"fs", std::nullopt, damage});
+        result.error.clear();  // it explains whatever the target ran into
+    }
     return result;
 }
 
-void Replayer::judge(Result& result) {
-    const auto damaged = [&](const std::string& text) {
-        // A full tmpfs looks like a damaged filesystem. Do not blame ext4 for it.
-        if (free_bytes(workdir_) < log_.data_size()) throw Error("out of space in " + workdir_.string());
-        result.violations.push_back({"fs", std::nullopt, text});
-    };
-
+std::string Sandbox::recover(Result& result) {
     Stopwatch watch;
     Mount mount;
-    if (const int e = mount.try_mount(loop_.device(), mountpoint_.path, ""); e != 0) {
-        if (!means_damaged(e)) throw Error("mount " + loop_.device() + ": " + std::strerror(e));
-        damaged("ext4 does not mount: " + std::string(std::strerror(e)));
-        return;
+    if (const int e = mount.try_mount(loop_.device(), mountpoint_.path, type_.name, type_.replay_options); e != 0) {
+        if (!means_damaged(e)) throw Error("mount " + loop_.device() + " as " + type_.name + ": " + std::strerror(e));
+        return type_.name + " does not mount: " + std::strerror(e);
     }
     result.timings[Phase::mount] = watch.lap();
 
-    run_check(result);
+    run_target_check(result);
     result.timings[Phase::check] = watch.lap();
 
-    const std::string errors = read_small_file("/sys/fs/ext4/" + loop_.name() + "/errors_count");
-    if (errors != "0\n") damaged("ext4 recorded errors: " + errors.substr(0, errors.find('\n')));
+    std::string damage =
+        type_.kernel_errors(open_or_throw(mountpoint_.path, O_RDONLY | O_DIRECTORY).get(), loop_.name());
     mount.unmount();
     result.timings[Phase::umount] = watch.lap();
+
+    if (damage.empty() && checker_.fsck) damage = run_fsck();
+    result.timings[Phase::fsck] = watch.lap();
+    return damage;
 }
 
-void Replayer::run_check(Result& result) {
-    const auto r = run(target_.command("check", mountpoint_.path, {"--acked", acked_.path.string()}), {.timeout = kCheckTimeout});
+void Sandbox::run_target_check(Result& result) {
+    const auto r = run(checker_.target.command("check", mountpoint_.path, {"--acked", acked_.path.string()}),
+                       {.timeout = kCheckTimeout});
     std::istringstream lines(r.output);
     for (std::string line; std::getline(lines, line);) {
         std::istringstream in(line);
@@ -126,6 +133,46 @@ void Replayer::run_check(Result& result) {
                        " violations reported\n" + r.output;
         result.violations.clear();
     }
+}
+
+std::string Sandbox::run_fsck() {
+    // The tool reads through the block device's page cache, the filesystem did not write through
+    // it. Drop it, so that the tool sees what unmount left on the device.
+    loop_.drop_cache();
+    auto argv = type_.fsck;
+    argv.push_back(loop_.device());
+    const Outcome r = run(argv, {.timeout = kFsckTimeout});
+    if (r.ok()) return {};
+    if (r.signaled || r.timed_out || !type_.fsck_found_damage(r.code))
+        throw Error(argv.front() + " " + r.describe() + "\n" + r.output);
+    std::string what = argv.front() + " " + r.describe();
+    std::istringstream lines(r.output);
+    for (std::string line; std::getline(lines, line);) {
+        const bool noise = line.find_first_not_of(" \t") == std::string::npos ||
+                           std::any_of(type_.fsck_noise.begin(), type_.fsck_noise.end(),
+                                       [&](const std::string& prefix) { return line.starts_with(prefix); });
+        if (!noise) return what + ": " + line;
+    }
+    return what;
+}
+
+// --- Replayer ------------------------------------------------------------------------------
+
+Replayer::Replayer(const Log& log, const Checker& checker, const fs::path& workdir, const std::string& tag)
+    : log_(log), image_(log), sandbox_(log.filesystem(), log.data_size(), log.sector_size(), checker, workdir, tag) {}
+
+Result Replayer::replay(const State& state) {
+    Stopwatch watch;
+    image_.move_to(state.k);
+    const DurableImage::Overlay overlay(image_, state);
+    const auto prepared = watch.lap();
+    Result result = sandbox_.judge(acked_file(log_.acks_before(state.k)), [&](int fd) { image_.write_to(fd); });
+    result.k_checked = state.k;
+    result.timings[Phase::write] += prepared;
+    watch.lap();
+    if (!result.violations.empty()) result.sum = image_.sum();
+    result.timings[Phase::hash] = watch.lap();
+    return result;
 }
 
 }  // namespace powercut

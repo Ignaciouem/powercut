@@ -189,6 +189,18 @@ std::uint64_t parse_u64(std::string_view text, const std::string& what) {
     return v;
 }
 
+Fields parse_fields(std::string_view text, const std::string& what) {
+    Fields fields;
+    while (!text.empty()) {
+        const auto line = text.substr(0, text.find('\n'));
+        text.remove_prefix(std::min(text.size(), line.size() + 1));
+        const auto eq = line.find('=');
+        if (eq == std::string_view::npos || !fields.emplace(line.substr(0, eq), line.substr(eq + 1)).second)
+            throw Error(what + ": malformed or duplicate line: " + std::string(line));
+    }
+    return fields;
+}
+
 std::string Outcome::describe() const {
     if (timed_out) return "timed out";
     return (signaled ? "killed by signal " : "exited ") + std::to_string(code);

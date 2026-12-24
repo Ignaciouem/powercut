@@ -51,7 +51,7 @@ public:
             if (!is_mark) out += e.data;
         }
         powercut::write_file(dir_ / powercut::kLogImage, out + std::string(4 * ss_, '\0'));
-        powercut::write_capture_meta(dir_, kDeviceSize, ss_);
+        powercut::write_capture_meta(dir_, {.data_size = kDeviceSize, .sector_size = ss_});
         return powercut::Log(dir_);
     }
 

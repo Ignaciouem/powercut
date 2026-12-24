@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -75,6 +76,8 @@ void pwrite_all(int fd, const void* data, std::size_t len, std::uint64_t offset)
 void write_file(const fs::path& path, std::string_view content);
 std::string read_small_file(const fs::path& path);  // empty if it does not exist
 std::uint64_t parse_u64(std::string_view text, const std::string& what);
+using Fields = std::map<std::string, std::string>;
+Fields parse_fields(std::string_view text, const std::string& what);  // key=value lines, no key twice
 
 struct Outcome {
     int code = -1;          // exit status, or the signal number if signaled

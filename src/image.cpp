@@ -33,6 +33,12 @@ std::string describe(std::span<const Piece> pieces) {
 
 std::string describe(const State& state) { return std::to_string(state.k) + '/' + describe(state.pieces); }
 
+std::string describe(std::uint64_t device_size, std::span<const Extent> extents) {
+    std::string out = std::to_string(device_size) + ' ' + std::to_string(extents.size()) + '\n';
+    for (const Extent& e : extents) out += std::to_string(e.offset) + ' ' + std::to_string(e.length) + '\n';
+    return out;
+}
+
 State parse_state(const Log& log, const std::string& text) {
     const auto split = [](std::string_view s, char at) {
         std::vector<std::string_view> parts;
@@ -90,6 +96,8 @@ DurableImage::~DurableImage() { ::munmap(data_, log_.data_size()); }
 void DurableImage::write_sector(const Entry& e, std::uint32_t offset) {
     const std::size_t ss = log_.sector_size();
     const std::uint64_t at = (e.sector + offset) * ss;
+    // mkfs.xfs zeroes a 64 MiB log. Zeroes on a block that is still all zero change nothing.
+    if (touched_[at / kBlock] == 0 && (e.payload == nullptr || is_all_zero(e.payload + offset * ss, ss))) return;
     if (e.payload == nullptr) std::memset(data_ + at, 0, ss);
     else std::memcpy(data_ + at, e.payload + offset * ss, ss);
     touched_[at / kBlock] = 1;
@@ -124,42 +132,48 @@ DurableImage::Overlay::Overlay(DurableImage& image, const State& state) : image_
 DurableImage::Overlay::~Overlay() {
     const std::size_t ss = image_.log_.sector_size();
     for (std::size_t i = sectors_.size(); i-- > 0;)
-        std::memcpy(image_.data_ + sectors_[i] * ss, saved_.data() + i * ss, ss);
+        if (image_.touched_[sectors_[i] * ss / kBlock] != 0)
+            std::memcpy(image_.data_ + sectors_[i] * ss, saved_.data() + i * ss, ss);
+}
+
+std::vector<Extent> DurableImage::extents() const {
+    std::vector<Extent> out;
+    for (std::size_t b = 0; b < touched_.size(); ++b) {
+        const std::uint64_t at = b * kBlock;
+        const std::uint64_t length = std::min(kBlock, log_.data_size() - at);
+        if (touched_[b] == 0 || is_all_zero(data_ + at, length)) continue;
+        if (!out.empty() && out.back().offset + out.back().length == at) out.back().length += length;
+        else out.push_back({at, length});
+    }
+    return out;
 }
 
 void DurableImage::write_to(int fd) const {
-    const std::uint64_t size = log_.data_size();
-    std::uint64_t start = 0;  // pending run of non-zero blocks [start, end)
-    std::uint64_t end = 0;
-    const auto flush = [&] {
-        if (end > start) pwrite_all(fd, data_ + start, end - start, start);
-    };
-    for (std::size_t b = 0; b < touched_.size(); ++b) {
-        const std::uint64_t at = b * kBlock;
-        const std::uint64_t len = std::min(kBlock, size - at);
-        if (touched_[b] == 0 || is_all_zero(data_ + at, len)) continue;
-        if (at != end) {
-            flush();
-            start = at;
-        }
-        end = at + len;
-    }
-    flush();
+    for (const Extent& e : extents()) pwrite_all(fd, data_ + e.offset, e.length, e.offset);
+}
+
+DurableImage::Content DurableImage::content() const {
+    const auto runs = extents();
+    Content out{describe(log_.data_size(), runs), {}};
+    for (const Extent& e : runs) out.data.append(reinterpret_cast<const char*>(data_ + e.offset), e.length);
+    return out;
 }
 
 DurableImage::Sum DurableImage::sum() const {
-    static constexpr std::array<std::uint8_t, kBlock> kZero{};
-    const auto length = [&](std::size_t b) { return std::min(kBlock, log_.data_size() - b * kBlock); };
-    std::size_t blocks = touched_.size();
-    while (blocks > 0 && (touched_[blocks - 1] == 0 || is_all_zero(data_ + (blocks - 1) * kBlock, length(blocks - 1))))
-        --blocks;
+    const auto runs = extents();
+    const std::string header = describe(log_.data_size(), runs);
     Sha256 sha;
+    sha.update(header.data(), header.size());
     std::uint64_t bytes = 0;
-    for (std::size_t b = 0; b < blocks; ++b) {
-        sha.update(touched_[b] != 0 ? data_ + b * kBlock : kZero.data(), length(b));  // do not fault in untouched pages
-        bytes += length(b);
+    for (const Extent& e : runs) {
+        sha.update(data_ + e.offset, e.length);
+        bytes += e.length;
     }
     return {sha.hex(), bytes};
+}
+
+std::uint64_t DurableImage::touched_bytes() const {
+    return static_cast<std::uint64_t>(std::count(touched_.begin(), touched_.end(), std::uint8_t{1})) * kBlock;
 }
 
 // --- Window --------------------------------------------------------------------------------

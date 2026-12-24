@@ -50,10 +50,11 @@ set_tests_properties(selftest.parser PROPERTIES LABELS selftest TIMEOUT 120)
 
 # One gate at a time: each powercut runs its own pool of worker processes, and /tmp is a
 # 2 GiB tmpfs. RUN_SERIAL already excludes every other test; the lock names the resource.
+# A Phase 2A gate passes the filesystem as an extra argument (SPEC §10).
 function(add_gate name gate sector)
   add_test(NAME calibrate.${name}
     COMMAND calibrate ${gate} $<TARGET_FILE:powercut>
-            $<TARGET_FILE:mini_wal> $<TARGET_FILE:sqlite_wal> ${sector})
+            $<TARGET_FILE:mini_wal> $<TARGET_FILE:sqlite_wal> ${sector} ${ARGN})
   set_tests_properties(calibrate.${name} PROPERTIES
     LABELS calibration RUN_SERIAL TRUE RESOURCE_LOCK powercut_dm TIMEOUT 1800)
 endfunction()
@@ -68,3 +69,27 @@ foreach(ss 512 4096)
     add_gate(${gate}.${ss} ${gate} ${ss})
   endforeach()
 endforeach()
+
+# --- Phase 2A
+add_gate(fs_preflight fs_preflight 512)
+foreach(fs xfs btrfs)
+  add_gate(teardown.${fs} teardown 512 ${fs})
+  foreach(ss 512 4096)
+    add_gate(replay_identity.${fs}.${ss} fs_replay_identity ${ss} ${fs})
+    foreach(gate
+        mini_wal_clean mutant_no_fdatasync mutant_no_dir_fsync mutant_ack_before_sync
+        sqlite_full sqlite_normal)
+      add_gate(${gate}.${fs}.${ss} ${gate} ${ss} ${fs})
+    endforeach()
+  endforeach()
+endforeach()
+foreach(fs ext4 xfs)
+  add_gate(superblock.${fs}.512 superblock 512 ${fs})
+endforeach()
+foreach(fs ext4 xfs btrfs)
+  add_gate(health.${fs} health 4096 ${fs})
+  foreach(ss 512 4096)
+    add_gate(bundle.${fs}.${ss} bundle ${ss} ${fs})
+  endforeach()
+endforeach()
+add_gate(bundle_reject bundle_reject 512 ext4)

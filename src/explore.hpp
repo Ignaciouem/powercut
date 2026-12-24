@@ -6,6 +6,7 @@
 
 #include "capture.hpp"
 #include "generate.hpp"
+#include "replay.hpp"
 
 namespace powercut {
 
@@ -17,7 +18,14 @@ struct ExploreOptions {
     std::optional<std::uint64_t> max_states;
 };
 
+struct Explanation {  // SPEC §6, Attribution
+    std::string dropped = "-", torn = "-", late = "-";
+};
+
 // Needs only log.img and capture.meta in workdir. Returns the process exit status.
-int explore(const fs::path& workdir, const ExploreOptions& options, const Target& target);
+int explore(const fs::path& workdir, const ExploreOptions& options, const Checker& checker);
+
+// Explains one violating state on its own.
+Explanation explain(const Log& log, const Checker& checker, const fs::path& workdir, const State& state);
 
 }  // namespace powercut

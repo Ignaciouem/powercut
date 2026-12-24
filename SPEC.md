@@ -1,6 +1,6 @@
-# powercut: Phase 1 specification
+# powercut: specification
 
-Status: approved 2026-12-24 and implemented in `src/`.
+Status: Phase 1 (§0 to §9) approved 2026-12-24 and implemented in `src/`. Phase 2A (§10) approved and implemented 2026-12-25.
 Platform: Ubuntu 26.04 LTS arm64, kernel 7.0, in the Lima VM `linux-lab` (§9).
 Kernel facts are from `drivers/md/dm-log-writes.c` (target 1.1.0; identical in 7.0 and mainline), `drivers/md/dm.c`, `fs/ext4/fsync.c`, `fs/jbd2/`.
 Numbers marked *(budget)* are targets, not measurements.
@@ -85,7 +85,7 @@ Read rules: parse only after `dmsetup remove` returns (`nr_entries` is rewritten
 10. Unmount; `fsync` the dm device (below); check `dmsetup status` has no `logging_disabled`; `dmsetup remove --retry` (udev may briefly hold the device); wait for both loops to detach.
 11. Write `capture.meta` to a temporary name and rename it. It is last, so its presence means the capture is complete.
 
-**Why the `fsync` in step 10.** The target's destructor puts writes that were never flushed at the **head** of its logging queue (`list_splice_init(&unflushed_blocks, &logging_blocks)` in `log_writes_dtr`). If its thread still has entries queued, those writes are logged before entries that really came first: the log is rejected, or worse, accepted with the wrong order. Unmounting btrfs ends with such a write, the mirror superblock. The race hit about 1 in 2,000 captures. With the thread starved on purpose, 9 of 48 btrfs captures were rejected and 2 rebuilt a wrong image; with the `fsync`, 0 of 46. After it nothing is unflushed, so a capture never ends in a TAIL.
+**Why the `fsync` in step 10.** The target's destructor puts writes that were never flushed at the **head** of its logging queue (`list_splice_init(&unflushed_blocks, &logging_blocks)` in `log_writes_dtr`). If its thread still has entries queued, those writes are logged before entries that really came first: the log is rejected, or worse, accepted with the wrong order. Unmounting btrfs ends with such a write, the mirror superblock. The race hit about 1 in 2,000 captures. With the thread starved on purpose, 9 of 48 btrfs captures were rejected and 2 rebuilt a wrong image; with the `fsync`, 0 of 46. After it nothing is unflushed, so a capture never ends in a TAIL (G1 checks).
 
 **`capture.meta`.** The log does not record the size of the data device. One `key=value` per line:
 
@@ -211,7 +211,7 @@ State descriptor, used in reports and accepted by `materialize`:
 - Pass 1 generates all candidates and keeps `H -> (max k, strategy, descriptor)`. Pass 2 replays each `H` once, using `A(max k)`.
 - Sound: recovery depends only on the image, and `A` grows with `k`. An id lost at any `k` is also missing at `max k`, and `(image, max k)` is itself a legal state.
 - A hash collision could only hide a state. At 10^6 states the 128-bit probability is about 10^-27.
-- SHA-256 is computed only for violating images, for the report. It covers the image up to its last non-zero 4 KiB block; the report gives that length as `bytes`, and the rest of the image is zero. The free space behind it is most of the device (about 52 of 64 MiB in calibration), and SHA-256 cannot skip it. Check with `head -c <bytes> <img> | sha256sum`.
+- SHA-256 is computed only for violating images, for the report. It covers the device size, and the offset, length and content of every non-zero extent (§10.7), so free space costs nothing.
 
 ## 6. Replay loop
 
@@ -315,7 +315,7 @@ complete=1
 ```
 
 (Keys are grouped above for brevity; `violation` lines are the exception and hold all their fields on one line.)
-`mark` = last mark before `k`. `id` = lowest violated id. `dropped`, `torn` and `late` follow §6; an empty field is `-`. `violations.*` count images, by the class of the first `VIOLATION` line. `state_digest` = SHA-256 over the sorted `(H, max k)` list.
+`mark` = last mark before `k`. `id` = lowest violated id. `dropped`, `torn` and `late` follow §6; an empty field is `-`. `sha256` = digest of the image in the canonical form of §10.7: it commits to the device size and to the offset and length of each non-zero extent as well as to the bytes, so moved data cannot collide. `bytes` = size of the non-zero content. `violations.*` count images, by the class of the first `VIOLATION` line. `state_digest` = SHA-256 over the sorted `(H, max k)` list.
 
 ## 8. Phase 1 non-goals
 
@@ -349,3 +349,199 @@ limactl shell linux-lab -- make verify       # everything; uses sudo for the tes
 Kernel: 6.5 or later, for `cachestat(2)` (§2.1).
 
 Packages: `clang` or `g++`, `cmake`, `ninja-build`, `make`, `libsqlite3-dev`, `dmsetup`, `e2fsprogs`, `util-linux`, `kmod`.
+
+## 10. Phase 2A
+
+Status: approved and implemented 2026-12-25. Phase 1 (§0 to §9) applies unchanged unless a rule here replaces it.
+Numbers are measured in `linux-lab` with a throwaway prototype (57,528 replayed states: every filesystem, sector size and calibration workload) unless marked *(budget)*.
+
+### 10.1 Filesystems
+
+`--fs ext4|xfs|btrfs`, default `ext4`. Everything that depends on the filesystem is in one table in the code:
+
+| | ext4 | xfs | btrfs |
+|---|---|---|---|
+| Default `--data-size` | 64 MiB | 300 MiB | 128 MiB |
+| Smallest `mkfs` accepts | below 64 MiB | 300 MiB | 109 MiB (metadata is DUP by default) |
+| `mkfs` | as §2 | `mkfs.xfs -q -f -K` | `mkfs.btrfs -q -f -K` |
+| Capture mount options | `noatime,commit=600` | `noatime,nodiscard` | `noatime,commit=600,nodiscard` |
+| Replay mount options | `noatime` | `noatime,nouuid,nodiscard` | `noatime,commit=600,nodiscard` |
+| Background flusher (A1) | jbd2, `commit=600` | log worker, `fs.xfs.xfssyncd_centisecs` (30 s) | transaction kthread, `commit=600` |
+| Kernel health, before unmount (all: not forced read-only) | `errors_count` is 0 | `syncfs` succeeds (fails after a shutdown); `XFS_IOC_FSGEOMETRY` reports `sick == 0` | all 5 `BTRFS_IOC_GET_DEV_STATS` counters are 0 |
+| Offline check, after unmount | `e2fsck -fn` | `xfs_repair -n` | `btrfs check --readonly --check-data-csum` |
+| Its cost per state | 2 ms | 9 to 16 ms | 2 to 3 ms |
+
+- `mkfs` options are the distribution's defaults otherwise. Unsupported small filesystems (`mkfs.xfs --unsupported`) are not used: they are not what anyone runs.
+- **`--data-size <MiB>`**, up to 1024. Below a filesystem's minimum, `mkfs` fails and capture exits 2 with its message.
+- Replay mounts also use `nosuid,nodev`.
+- `nodiscard`: loop devices support discard, and btrfs would otherwise discard asynchronously from a kernel thread.
+- **Duplicate UUIDs.** Every worker mounts a copy of the same filesystem at the same time. XFS needs `nouuid`. Btrfs gives each copy a temporary fsid, which needs Linux 6.7, and forgets a single-device filesystem when it is unmounted, so nothing carries over to the next state. Checked on one capture (1,931 images): 1, 4 and 8 workers report identical violations, also while another process runs `btrfs device scan` in a loop. G14 repeats the comparison of 1 and 4. A mount that fails with `EEXIST` or `EBUSY` is an environment error (exit 2), never an `fs` violation.
+
+### 10.2 Assumption A1 per filesystem
+
+A kprobe on `log_writes_map` counted flushes submitted to the log target while another was pending, between `begin` and `end`:
+
+| Workload | ext4 | xfs | btrfs |
+|---|---|---|---|
+| `mini_wal`, SQLite `FULL`, SQLite `NORMAL` | 0 of 148 | 0 of 155 | 0 of 141 |
+| Control: 4 parallel `fsync` writers | 1 of 41 | 3 of 53 | 0 of 44 |
+
+The control shows that the probe sees overlaps on ext4 and xfs; on btrfs it saw none even there. So A1 holds for single-threaded targets on all three, as long as no timer fires. Capture enforces that: it records `mounted_ms` (mount until the `end` mark) and `flusher_ms` (600000, or the XFS interval read from the sysctl), and exits 2 unless `mounted_ms < flusher_ms`. powercut never changes the sysctl, because it is global. Calibration workloads take 7 to 19 ms from `begin` to `end`.
+
+The event model (§3) needs no change. XFS writes its log, and btrfs its superblock, as FUA writes of up to many sectors: `V(k) = {w}` with `n > 1`, explored by `torn-tail`.
+
+### 10.3 `capture.meta`
+
+`capture_meta=1` stays. New keys, after the existing three:
+
+```
+fs=xfs
+mounted_ms=41
+flusher_ms=30000
+mkfs=<first line of the tool's --version output>
+kernel=<uname -r>
+```
+
+A missing `fs` means `ext4`, so Phase 1 captures stay valid. An unknown `fs` rejects the capture (exit 2). `explore`, `materialize` and `repro` take the filesystem from here and have no `--fs` option.
+
+### 10.4 Memory
+
+tmpfs is 2 GiB and RAM 4 GiB. Measured at `SS=512`:
+
+| MiB | ext4 | xfs | btrfs |
+|---|---|---|---|
+| `data.img` + `log.img` allocated | 17 | 131 | 17 |
+| Added by explore, 4 workers | 5 | 10 | 9 |
+| Largest worker RSS | 17 | 84 | 19 |
+| Non-zero content of one image | 1.2 | 2.3 | 2.1 |
+| Last non-zero byte at | 14 | 225 | 71 |
+
+- `mkfs.xfs` zeroes its 64 MiB log through the device, so those zeroes are in both images.
+- **Zeroes written to a block that was never written** leave the in-memory image untouched. Otherwise every XFS worker would hold and scan 64 MiB of zeroes.
+- **Free-space check** replaces §6: `(jobs + 1) * (N + 32 MiB)`, where `N` is the number of bytes in blocks that are ever non-zero, known after pass 1. The old rule, `(jobs + 1) * data_size_bytes`, would demand 1.5 GiB for XFS although 10 MiB are used.
+- Before reporting any `fs` violation, at least 32 MiB of tmpfs must still be free; otherwise exit 2.
+- The persistent loop per worker (§2.1) is unchanged. The offline check reads through it, so its cached pages are dropped by the next state's first flush.
+
+### 10.5 Verdict
+
+Replaces the classification table in §6:
+
+| Step | Observation | Result |
+|---|---|---|
+| mount | `EUCLEAN`, `EBADMSG`, `EINVAL`, `EIO` | `fs`; nothing else runs |
+| mount | any other error | exit 2 |
+| kernel health | not clean | `fs` |
+| offline check | reports damage: `e2fsck` 4 (alone or with other bits), `xfs_repair` 1 or 2, `btrfs check` 1 | `fs` |
+| offline check | any other non-zero exit, signal, timeout (60 s) | exit 2 |
+| target check | exit 0 / exit 10 | pass / violation, class from its output |
+| target check | any other exit, signal, timeout | `errors.checker` if the filesystem is healthy; otherwise `fs` only |
+
+- `fs` comes first in the list of violations, because it explains whatever the target then reports.
+- **The last row matters on btrfs.** Reading a block with a bad data checksum returns `EIO`, so the target exits 3. That is a filesystem fault, not a broken checker.
+- **The offline check sees the state after unmount.** The device's page cache is dropped first (`BLKFLSBUF`, `cachestat` = 0, as in §2.1), because the filesystem writes its metadata past that cache and the tool reads through it. `e2fsck` needs `-f`: a freshly replayed filesystem is marked clean and would be skipped. `xfs_repair` 2 means a dirty log; with `-n` it was seen to report that as 1, and both count.
+- `--no-fsck` (explore, run, repro, repro-run) skips the offline check. The report states `fsck=0|1`. Calibration requires 1.
+- The offline check found nothing in any prototype state that mounted, so it adds no false positives. Gate G17 shows that it does find damage.
+
+### 10.6 Expected differences between filesystems
+
+| Case | ext4 | xfs | btrfs |
+|---|---|---|---|
+| `mini_wal` clean, SQLite `FULL` | clean | clean | clean |
+| SQLite `NORMAL` | clean, loses up to 4 acks | same | same, plus the torn superblock at `SS=512` |
+| `ack_before_sync` | `durability`, append ids | same | same |
+| `no_dir_fsync` | `durability`, rotation ids | same | same |
+| `no_fdatasync` | `durability`, id 2 | mostly `integrity`, "expected id 2" | mostly `integrity`, "expected id 2" |
+| Torn superblock, `SS=512` | unmountable | impossible | unmountable |
+
+- **`no_dir_fsync` is caught on all three.** The next `fdatasync` of the renamed file also persists the rename on each of them, so only the rotation acks are exposed.
+- **`no_fdatasync`.** Appended data is lost on all three, but the file differs. On ext4 the segment is longer than its data (8192 bytes, zeroes from 5611), so recovery stops there. On XFS and btrfs its size matches the data that was written, so it ends cleanly after record 1, recovery goes on to segment 2, and finds id 9 where it expects 2. Both are the same bug on the append path, and the loss is real: on all three, record 2 first appears in the log **after** the `end` mark, written by the unmount, although its ack was logged long before.
+- **Superblock.** ext4: §6. XFS: the kernel writes its superblock as exactly one sector at either `SS`, so no state can tear it. Btrfs: 4096 bytes at 64 KiB (device sectors 128 to 135), written with FUA at every fsync, checksum in the first 32 bytes. In the 141 writes captured, an fsync changes only the first 512 bytes, so a tear is harmless; a full transaction commit also changes 512-byte sectors 1, 5 and 6, and a tear then gives `superblock checksum mismatch`. `mount` does not try the mirror copy at 64 MiB, but `btrfs rescue super-recover` repairs it from there. ext4 has no such copy at 64 MiB (§6).
+- **What triggers a full btrfs commit** is data volume, not time (`commit=600` rules out the timer). In SQLite `NORMAL`, one `fdatasync` of the WAL covers a whole checkpoint interval of pages; btrfs allocates a new chunk for them, and `btrfs_log_dentry_safe` then returns `BTRFS_LOG_FORCE_COMMIT`. Clean `mini_wal` and SQLite `FULL` stay on the log-tree path: 0 full commits in 160 captures, half of them with 6 busy loops on 4 CPUs. The margin is at least 2x: `FULL` with 96 operations has none, with 192 it has 1; `mini_wal` has none up to 384. G15 counts the commits in the log, so a change here fails with that explanation and not as an unexplained `fs` violation.
+- In calibration only SQLite `NORMAL` reaches a full commit: 5 of 1,931 images, the same in every capture made. These are legal states and real findings. They are asserted, not excused (G15).
+
+### 10.7 Image digest
+
+**Changes §5 and the meaning of two report fields.** Hashing up to the last non-zero block costs powercut 3 ms per failing image on ext4, 19 ms on btrfs and 64 to 79 ms on XFS, whose last block is at 225 MiB. That is most of the time spent on such an image. Instead:
+
+```
+extents = first line "<device size> <number of extents>\n", then one line "<offset> <length>\n"
+          per maximal run of non-zero 4 KiB blocks, ascending; all in decimal bytes
+data    = the bytes of those runs, concatenated
+sha256  = SHA-256(extents || data)            bytes = size of data
+```
+
+Measured per failing image: 0.2 ms on ext4, 0.3 ms on btrfs, 1.0 ms on XFS. It is canonical: equal images give equal digests, however their zeroes came about. It is also unambiguous: the count in the first line fixes where `extents` ends, so different device sizes or offsets always hash different input. The two parts are exactly the bundle files of §10.8, so `cat image.extents image.data | sha256sum` checks it.
+
+### 10.8 Reproducer bundle
+
+```
+powercut repro     --workdir W (--state <descriptor> | --from-report R [--violation N]) --out B [--no-fsck] -- <target> <args>
+powercut repro-run B [--no-fsck] -- <target> <args>
+```
+
+`--violation N` is the N-th `violation` line of `R`, from 1; default 1. A bundle is a directory:
+
+| File | Content |
+|---|---|
+| `repro.meta` | `key=value` lines, below |
+| `image.extents`, `image.data` | the failing image before recovery, as in §10.7 |
+| `acked` | `A(k)`: one decimal id per line, ascending |
+
+```
+repro_meta=1
+fs= sector_size= data_size_bytes= sha256= bytes= acked_sha256=
+class= id= detail=                                      the expected verdict
+state= k= mark= strategy= dropped= torn= late=          where it came from; strategy is - with --state
+fsck= kernel= mkfs= target= target_args= target_sha256=
+complete=1
+```
+
+- **Size:** 1.2 to 2.3 MiB in calibration, uncompressed; `tar --zstd` makes about 170 KB of it. No sparse file and no compression library, so a bundle may be written to any filesystem, including the VirtioFS share. The capture's `log.img` is not needed.
+- **`target`** is the program's file name without its path. `target_args` is recorded as given, quoted for a shell where needed, so it can contain paths; nothing else identifies the user or machine beyond the kernel release.
+- **By hand,** without powercut: `truncate -s <device size> img`, then copy each extent with `dd conv=notrunc`.
+
+**`repro`** never writes a bundle that does not reproduce:
+
+1. Rebuild the state from the log; compute its digest. With `--from-report`, it must equal the report's `sha256`, otherwise the report is from another capture (exit 2).
+2. Replay it once (§6, §10.5) against `A(k)`. A pass is exit 2. With `--from-report`, class and `id` must equal the report's.
+3. Attribution: copied from the report, or computed for `--state`.
+4. Write to a temporary directory next to `B`, then rename. `B` must not exist. Any failure leaves nothing.
+
+Exit 0 on success, 2 on error, 128+N on a signal.
+
+**`repro-run`** treats a bundle as untrusted input, because it runs as root. It reads the bundle once, never writes to it, and gives the same result every time:
+
+1. Validate everything before touching a device: regular files only, no symlinks; known `fs`, `SS` and data size within limits; `image.extents` exactly in the form of §10.7, for the device size in `repro.meta`: ascending, non-adjacent, 4 KiB-aligned, inside the device; `bytes`, `sha256` and `acked_sha256` match; `complete=1` last. Otherwise exit 2.
+2. Mount options come from §10.1, never from the bundle, plus `nosuid,nodev`. `target`, `target_args` and `detail` are for the reader; powercut ignores them. The target to run is always the one after `--`.
+3. Rebuild the image in a private workdir under `/tmp/powercut`, replay it once on one loop device, clean up as in §2.2.
+4. Print `repro_result=1`, `reproduced=0|1`, `class=`, `id=`, `sha256=`, `detail=`, `target_match=0|1` (against `target_sha256`), `complete=1`.
+
+| Exit | Meaning |
+|---|---|
+| 0 | no violation: e.g. the target has been fixed |
+| 1 | reproduced: same class and `id` |
+| 3 | a violation, but a different one |
+| 2, 128+N | as in §7 |
+
+A malicious filesystem image can still attack the kernel's filesystem code. Run bundles from strangers only in a disposable VM.
+
+### 10.9 Interfaces
+
+```
+capture, run            + --fs ext4|xfs|btrfs  --data-size <MiB>
+explore, run            + --no-fsck
+repro, repro-run        new
+```
+
+Report: `fs=` and `fsck=` follow `powercut_report=1`; `avg_us.fsck` follows `avg_us.umount`; `sha256` and `bytes` as in §10.7.
+
+### 10.10 Phase 2A non-goals
+
+- Several devices, RAID, zoned devices, external logs, XFS realtime; btrfs profiles, compression, `nodatacow` or subvolumes other than the defaults.
+- Finding or fixing filesystem bugs beyond reporting them. Running the filesystems' repair tools in write mode.
+- XFS metadata write-back inside the explored range: calibration never fills the 64 MiB log or reaches the 30 s timer, so torn in-place XFS metadata is not covered.
+- Bundles for more than one state; replaying a bundle on another filesystem or sector size.
+
+### 10.11 Environment
+
+Installed in `linux-lab` already; nothing to add: `xfsprogs` 6.18.0, `btrfs-progs` 6.17.1, `e2fsprogs` 1.47.2; modules `xfs` and `btrfs` load on 7.0.0-44. New requirements for other machines: those packages, and Linux 6.7 (§10.1).

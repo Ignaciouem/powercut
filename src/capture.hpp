@@ -16,7 +16,15 @@ struct Target {
                                      const std::vector<std::string>& extra = {}) const;
 };
 
+inline constexpr std::uint64_t kMaxDataSize = 1ULL << 30;
+
+struct CaptureOptions {
+    std::uint32_t sector_size = 512;
+    std::string fs = "ext4";
+    std::uint64_t data_size = 0;  // 0: the filesystem's default
+};
+
 // Leaves data.img, log.img and capture.meta in workdir, which must already exist.
-void capture(const fs::path& workdir, std::uint32_t sector_size, const Target& target);
+void capture(const fs::path& workdir, const CaptureOptions& options, const Target& target);
 
 }  // namespace powercut

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "filesystem.hpp"
 #include "sys.hpp"
 
 namespace powercut {
@@ -44,6 +45,16 @@ struct Event {
     std::uint32_t write_count() const { return writes_end() - writes_begin(); }
 };
 
+struct CaptureMeta {
+    std::uint64_t data_size = 0;
+    std::uint32_t sector_size = 0;
+    std::string fs = "ext4";
+    std::uint64_t mounted_ms = 0;  // from mount to the `end` mark
+    std::uint64_t flusher_ms = 0;
+    std::string mkfs = "-";  // version
+    std::string kernel = "-";
+};
+
 class Log {
 public:
     // Reads only log.img and capture.meta. Throws Error on anything malformed.
@@ -52,8 +63,10 @@ public:
     Log(const Log&) = delete;
     Log& operator=(const Log&) = delete;
 
-    std::uint32_t sector_size() const { return sector_size_; }
-    std::uint64_t data_size() const { return data_size_; }
+    std::uint32_t sector_size() const { return meta_.sector_size; }
+    std::uint64_t data_size() const { return meta_.data_size; }
+    const CaptureMeta& meta() const { return meta_; }
+    const Filesystem& filesystem() const { return powercut::filesystem(meta_.fs); }
     const std::vector<Entry>& entries() const { return entries_; }
     const std::vector<Event>& events() const { return events_; }
     std::uint32_t begin_event() const { return begin_; }
@@ -70,8 +83,7 @@ private:
 
     const std::uint8_t* map_ = nullptr;  // shared, read-only: workers inherit it across fork()
     std::uint64_t map_size_ = 0;
-    std::uint32_t sector_size_ = 0;
-    std::uint64_t data_size_ = 0;
+    CaptureMeta meta_;
     std::vector<Entry> entries_;
     std::vector<Event> events_;
     std::uint32_t begin_ = 0;
@@ -83,7 +95,7 @@ private:
     std::vector<Ack> acks_;
 };
 
-void write_capture_meta(const fs::path& workdir, std::uint64_t data_size, std::uint32_t sector_size);
+void write_capture_meta(const fs::path& workdir, const CaptureMeta& meta);
 bool valid_label(std::string_view label);
 
 }  // namespace powercut

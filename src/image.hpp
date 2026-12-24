@@ -40,7 +40,14 @@ void for_each_sector(const Log& log, const Piece& piece, Visit&& visit) {
         for (std::uint32_t s = r.lo; s <= r.hi; ++s) visit(s);
 }
 
-// D(k) held in memory; only pages ever written are allocated.
+struct Extent {  // bytes
+    std::uint64_t offset;
+    std::uint64_t length;
+    bool operator==(const Extent&) const = default;
+};
+std::string describe(std::uint64_t device_size, std::span<const Extent> extents);  // image.extents
+
+// D(k) held in memory; only pages ever written with something other than zeroes are allocated.
 class DurableImage {
 public:
     explicit DurableImage(const Log& log);
@@ -68,16 +75,25 @@ public:
 
     void write_to(int fd) const;  // a file of the device's size that is all zero
 
-    // SHA-256 of the first `bytes` bytes; everything after them is zero. Stopping at the last
-    // non-zero 4 KiB block matters: the free space behind it is most of the device.
+    // The canonical form of an image (SPEC §10.7): its non-zero 4 KiB blocks and where they are.
+    struct Content {
+        std::string extents;  // text: device size and extent count, then each offset and length
+        std::string data;
+    };
+    Content content() const;
+
     struct Sum {
-        std::string sha256;
-        std::uint64_t bytes = 0;
+        std::string sha256;       // of extents, then data
+        std::uint64_t bytes = 0;  // size of data
     };
     Sum sum() const;
 
+    // Bytes in blocks that have held anything but zeroes since the last step backwards.
+    std::uint64_t touched_bytes() const;
+
 private:
     void write_sector(const Entry& e, std::uint32_t offset);
+    std::vector<Extent> extents() const;
 
     const Log& log_;
     std::uint8_t* data_;

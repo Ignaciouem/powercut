@@ -37,11 +37,14 @@ bool valid_label(std::string_view label) {
     });
 }
 
-void write_capture_meta(const fs::path& workdir, std::uint64_t data_size, std::uint32_t sector_size) {
+void write_capture_meta(const fs::path& workdir, const CaptureMeta& meta) {
     const fs::path final_path = workdir / kCaptureMeta;
     const fs::path temporary = final_path.string() + ".tmp";
-    write_file(temporary, "capture_meta=1\ndata_size_bytes=" + std::to_string(data_size) +
-                              "\nsector_size=" + std::to_string(sector_size) + "\n");
+    write_file(temporary, "capture_meta=1\ndata_size_bytes=" + std::to_string(meta.data_size) +
+                              "\nsector_size=" + std::to_string(meta.sector_size) + "\nfs=" + meta.fs +
+                              "\nmounted_ms=" + std::to_string(meta.mounted_ms) +
+                              "\nflusher_ms=" + std::to_string(meta.flusher_ms) + "\nmkfs=" + meta.mkfs +
+                              "\nkernel=" + meta.kernel + "\n");
     fs::rename(temporary, final_path);
 }
 
@@ -69,19 +72,17 @@ Log::Log(const fs::path& workdir) {
 Log::~Log() { ::munmap(const_cast<std::uint8_t*>(map_), map_size_); }
 
 void Log::read_meta(const fs::path& path) {
-    std::istringstream in(read_small_file(path));
-    std::map<std::string, std::string> meta;
-    for (std::string line; std::getline(in, line);) {
-        const auto eq = line.find('=');
-        if (eq == std::string::npos) throw Error(path.string() + ": malformed line: " + line);
-        meta[line.substr(0, eq)] = line.substr(eq + 1);
-    }
-    if (meta["capture_meta"] != "1") throw Error(path.string() + " is missing or has an unknown version");
-    data_size_ = parse_u64(meta["data_size_bytes"], "data_size_bytes");
-    const auto ss = parse_u64(meta["sector_size"], "sector_size");
+    Fields fields = parse_fields(read_small_file(path), path.string());
+    if (fields["capture_meta"] != "1") throw Error(path.string() + " is missing or has an unknown version");
+    meta_.data_size = parse_u64(fields["data_size_bytes"], "data_size_bytes");
+    const auto ss = parse_u64(fields["sector_size"], "sector_size");
     if (ss != 512 && ss != 4096) throw Error("capture.meta: unsupported sector_size " + std::to_string(ss));
-    if (data_size_ == 0 || data_size_ % ss != 0) throw Error("capture.meta: bad data_size_bytes");
-    sector_size_ = static_cast<std::uint32_t>(ss);
+    if (meta_.data_size == 0 || meta_.data_size % ss != 0) throw Error("capture.meta: bad data_size_bytes");
+    meta_.sector_size = static_cast<std::uint32_t>(ss);
+    // Phase 1 captures have none of these.
+    if (fields.contains("fs")) meta_.fs = powercut::filesystem(fields["fs"]).name;
+    if (fields.contains("mkfs")) meta_.mkfs = fields["mkfs"];
+    if (fields.contains("kernel")) meta_.kernel = fields["kernel"];
 }
 
 void Log::parse() {
@@ -90,10 +91,10 @@ void Log::parse() {
     const auto count = le<std::uint64_t>(map_ + 16);
     const auto ss = le<std::uint32_t>(map_ + 24);
     if (count == 0) throw Error("log superblock: no entries");
-    if (ss != sector_size_)
+    if (ss != meta_.sector_size)
         throw Error("log superblock: sector size " + std::to_string(ss) + " disagrees with capture.meta");
 
-    const std::uint64_t device_sectors = data_size_ / ss;
+    const std::uint64_t device_sectors = meta_.data_size / ss;
     std::uint64_t off = ss;
     for (std::uint64_t i = 0; i < count; ++i) {
         const auto bad = [&](const std::string& why) {
@@ -183,7 +184,7 @@ void Log::find_range() {
 // either of the next two flush groups. If their bytes differ, the log cannot say which won.
 void Log::reject_ambiguous_order() const {
     const auto content = [&](const Entry& e, std::uint64_t sector) {
-        return e.payload == nullptr ? nullptr : e.payload + (sector - e.sector) * sector_size_;
+        return e.payload == nullptr ? nullptr : e.payload + (sector - e.sector) * meta_.sector_size;
     };
     for (std::size_t k = 0; k < events_.size(); ++k) {
         if (events_[k].kind != Event::Kind::fua) continue;
@@ -199,7 +200,7 @@ void Log::reject_ambiguous_order() const {
                 for (auto s = lo; s < hi; ++s) {
                     const auto* a = content(fua, s);
                     const auto* b = content(w, s);
-                    if (b == nullptr ? is_all_zero(a, sector_size_) : std::memcmp(a, b, sector_size_) == 0) continue;
+                    if (b == nullptr ? is_all_zero(a, meta_.sector_size) : std::memcmp(a, b, meta_.sector_size) == 0) continue;
                     throw Error("log entries " + std::to_string(events_[k].first) + " (FUA) and " +
                                 std::to_string(i) + " write sector " + std::to_string(s) +
                                 " differently and their order is unknown");

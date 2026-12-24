@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include <fcntl.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include "block.hpp"
@@ -12,12 +13,23 @@ namespace powercut {
 
 namespace {
 
-constexpr std::uint64_t kDataSize = 64ULL << 20;
 constexpr std::uint64_t kLogSize = 1ULL << 30;
 constexpr milliseconds kPhaseTimeout{600'000};
 
 void require_ok(const Outcome& r, const std::string& what) {
     if (!r.ok()) throw Error(what + " " + r.describe() + "\n" + r.output);
+}
+
+std::string first_line_of(const std::vector<std::string>& argv) {
+    const Outcome r = run(argv);
+    require_ok(r, argv.front());
+    return r.output.substr(0, r.output.find('\n'));
+}
+
+std::string kernel_release() {
+    struct utsname name {};
+    if (::uname(&name) != 0) fail_errno("uname");
+    return name.release;
 }
 
 }  // namespace
@@ -30,27 +42,35 @@ std::vector<std::string> Target::command(const std::string& phase, const fs::pat
     return argv;
 }
 
-void capture(const fs::path& workdir, std::uint32_t sector_size, const Target& target) {
+void capture(const fs::path& workdir, const CaptureOptions& options, const Target& target) {
+    const Filesystem& fs_under_test = filesystem(options.fs);
+    CaptureMeta meta{.data_size = options.data_size != 0 ? options.data_size : fs_under_test.default_data_size,
+                     .sector_size = options.sector_size,
+                     .fs = options.fs,
+                     .mkfs = first_line_of(fs_under_test.mkfs_version),
+                     .kernel = kernel_release()};
     remove_stale_devices();
     const fs::path mountpoint = workdir / "mnt";
     fs::create_directory(mountpoint);
-    create_sparse(workdir / kDataImage, kDataSize);
+    create_sparse(workdir / kDataImage, meta.data_size);
     create_sparse(workdir / kLogImage, kLogSize);
 
     // Declaration order is teardown order in reverse: unmount, remove dm, detach loops.
-    Loop data = Loop::attach(workdir / kDataImage, sector_size);
+    Loop data = Loop::attach(workdir / kDataImage, meta.sector_size);
     Loop log = Loop::attach(workdir / kLogImage, 512);
-    LogWritesDevice device("powercut-" + std::to_string(::getpid()), kDataSize, data, log);
+    LogWritesDevice device("powercut-" + std::to_string(::getpid()), meta.data_size, data, log);
     data.release_fd();
     log.release_fd();
     Mount mount;
 
-    require_ok(run({"mkfs.ext4", "-q", "-F", "-b", "4096", "-E",
-                    "nodiscard,lazy_itable_init=0,lazy_journal_init=0", device.path()}),
-               "mkfs.ext4");
+    auto mkfs = fs_under_test.mkfs;
+    mkfs.push_back(device.path());
+    require_ok(run(mkfs), mkfs.front());
     device.mark("mkfs");
-    if (const int e = mount.try_mount(device.path(), mountpoint, "commit=600"); e != 0)
-        throw Error("mount " + device.path() + ": " + std::strerror(e));
+    const auto mounted = Clock::now();
+    if (const int e = mount.try_mount(device.path(), mountpoint, fs_under_test.name, fs_under_test.capture_options); e != 0)
+        throw Error("mount " + device.path() + " as " + fs_under_test.name + ": " + std::strerror(e));
+    meta.flusher_ms = static_cast<std::uint64_t>(fs_under_test.flusher_interval().count());
 
     require_ok(run(target.command("setup", mountpoint), {.timeout = kPhaseTimeout}), "target setup");
     if (::syncfs(open_or_throw(mountpoint, O_RDONLY | O_DIRECTORY).get()) != 0) fail_errno("syncfs");
@@ -64,6 +84,12 @@ void capture(const fs::path& workdir, std::uint32_t sector_size, const Target& t
     require_ok(run(target.command("workload", mountpoint), {.timeout = kPhaseTimeout, .on_ack = on_ack}),
                "target workload");
     device.mark("end");
+    meta.mounted_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<milliseconds>(Clock::now() - mounted).count());
+    if (meta.mounted_ms >= meta.flusher_ms)
+        throw Error("the workload kept " + fs_under_test.name + " mounted for " + std::to_string(meta.mounted_ms) +
+                    " ms, but a kernel thread flushes on its own after " + std::to_string(meta.flusher_ms) +
+                    " ms, which the crash-state model does not allow");
 
     mount.unmount();
     device.flush();
@@ -72,7 +98,7 @@ void capture(const fs::path& workdir, std::uint32_t sector_size, const Target& t
     data.detach();
     log.detach();
     fs::remove(mountpoint);
-    write_capture_meta(workdir, kDataSize, sector_size);
+    write_capture_meta(workdir, meta);
 }
 
 }  // namespace powercut

@@ -45,13 +45,28 @@ void wait_until_no_loops_under(const fs::path& dir);
 class Mount {
 public:
     // Returns errno if mount(2) fails, 0 on success.
-    int try_mount(const std::string& device, const fs::path& target, const char* options);
+    int try_mount(const std::string& device, const fs::path& target, const std::string& type, const char* options);
     ~Mount();
     void unmount();
 
 private:
     fs::path target_;
     bool mounted_ = false;
+};
+
+// A directory we created, removed again unless it is meant to outlive us.
+class Workdir {
+public:
+    explicit Workdir(fs::path path);
+    ~Workdir();
+    Workdir(const Workdir&) = delete;
+    Workdir& operator=(const Workdir&) = delete;
+    const fs::path& path() const { return path_; }
+    void keep() { keep_ = true; }
+
+private:
+    fs::path path_;
+    bool keep_ = false;
 };
 
 class LogWritesDevice {

@@ -12,7 +12,7 @@ namespace powercut {
 
 // Replays every state, in parallel. results[i] belongs to states[i]. Whether it returns or
 // throws, all workers and their children are gone and their devices detached.
-std::vector<Result> replay_all(const Log& log, const Target& target, const fs::path& workdir,
+std::vector<Result> replay_all(const Log& log, const Checker& checker, const fs::path& workdir,
                                const std::vector<State>& states, std::uint32_t jobs);
 
 }  // namespace powercut

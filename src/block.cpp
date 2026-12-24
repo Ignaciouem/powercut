@@ -142,8 +142,8 @@ void wait_until_no_loops_under(const fs::path& dir) {
 
 // --- Mount ---------------------------------------------------------------------------------
 
-int Mount::try_mount(const std::string& device, const fs::path& target, const char* options) {
-    if (::mount(device.c_str(), target.c_str(), "ext4", MS_NOATIME, options) != 0) return errno;
+int Mount::try_mount(const std::string& device, const fs::path& target, const std::string& type, const char* options) {
+    if (::mount(device.c_str(), target.c_str(), type.c_str(), MS_NOATIME | MS_NOSUID | MS_NODEV, options) != 0) return errno;
     target_ = target;
     mounted_ = true;
     return 0;
@@ -164,6 +164,20 @@ void Mount::unmount() {
         sleep_for(milliseconds(5), Wait::teardown);
     }
     mounted_ = false;
+}
+
+// --- Workdir -------------------------------------------------------------------------------
+
+Workdir::Workdir(fs::path path) : path_(std::move(path)) {
+    fs::create_directories(path_.parent_path());
+    require_tmpfs(path_.parent_path());
+    if (!fs::create_directory(path_)) throw Error(path_.string() + " already exists");
+}
+
+Workdir::~Workdir() {
+    std::error_code error;
+    if (!keep_) fs::remove_all(path_, error);
+    if (error) std::fprintf(stderr, "powercut: cannot remove %s: %s\n", path_.c_str(), error.message().c_str());
 }
 
 // --- dm-log-writes -------------------------------------------------------------------------

@@ -28,6 +28,7 @@ struct Plan {
     std::vector<Job> jobs;      // sorted by k
     std::vector<State> states;  // parallel to jobs
     std::vector<Digest128> durable;  // durable[k] = H(D(k)), for every k up to the end of the log
+    std::uint64_t image_bytes = 0;   // in blocks that any state can make non-zero
     std::uint64_t crash_points = 0, candidates = 0, torn = 0, capped = 0;
 };
 
@@ -62,6 +63,7 @@ Plan make_plan(const Log& log, const ExploreOptions& options) {
         }
         durable = window.hash(durable, window.all_except({}));
     }
+    plan.image_bytes = image.touched_bytes();
 
     std::vector<std::pair<Digest128, Candidate>> sorted(std::make_move_iterator(unique.begin()),
                                                         std::make_move_iterator(unique.end()));
@@ -79,16 +81,12 @@ Plan make_plan(const Log& log, const ExploreOptions& options) {
     return plan;
 }
 
-struct Explanation {
-    std::string dropped = "-", torn = "-", late = "-";
-};
-
 // Explains why a state violates (SPEC §6, Attribution), reusing every result already known.
 class Attribution {
 public:
-    Attribution(const Log& log, const Target& target, const fs::path& workdir, const Plan& plan,
+    Attribution(const Log& log, const Checker& checker, const fs::path& workdir, const Plan& plan,
                 const std::vector<Result>& results)
-        : log_(log), target_(target), workdir_(workdir), plan_(plan), image_(log) {
+        : log_(log), checker_(checker), workdir_(workdir), plan_(plan), image_(log) {
         for (std::size_t i = 0; i < results.size(); ++i) memo_.emplace(plan.jobs[i].hash, results[i]);
     }
 
@@ -113,7 +111,7 @@ private:
         ++lookups_;
         auto it = memo_.find(hash);
         if (it == memo_.end() || it->second.k_checked < state.k) {
-            if (!replayer_) replayer_.emplace(log_, target_, workdir_, "attribution");
+            if (!replayer_) replayer_.emplace(log_, checker_, workdir_, "attribution");
             ++replays_;
             it = memo_.insert_or_assign(hash, replayer_->replay(state)).first;
             if (!it->second.error.empty()) throw Error("during attribution: " + it->second.error);
@@ -186,7 +184,7 @@ private:
     }
 
     const Log& log_;
-    const Target& target_;
+    const Checker& checker_;
     const fs::path& workdir_;
     const Plan& plan_;
     DurableImage image_;
@@ -229,18 +227,25 @@ std::uint32_t default_jobs() {
 
 }  // namespace
 
-int explore(const fs::path& workdir, const ExploreOptions& options, const Target& target) {
+Explanation explain(const Log& log, const Checker& checker, const fs::path& workdir, const State& state) {
+    ExploreOptions none;
+    none.strategies = {};
+    const Plan plan = make_plan(log, none);  // only for the hashes of every D(k)
+    return Attribution(log, checker, workdir, plan, {}).explain(state);
+}
+
+int explore(const fs::path& workdir, const ExploreOptions& options, const Checker& checker) {
     const Log log(workdir);
     const Plan plan = make_plan(log, options);
 
     std::uint32_t jobs = options.jobs != 0 ? options.jobs : default_jobs();
     jobs = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(plan.states.size(), 1, jobs));
-    if (const auto need = (jobs + 1) * log.data_size(); free_bytes(workdir) < need)
+    if (const auto need = (jobs + 1) * (plan.image_bytes + kHeadroom); free_bytes(workdir) < need)
         throw Error("exploring with " + std::to_string(jobs) + " jobs needs " + std::to_string(need >> 20) +
                     " MiB free in " + workdir.string());
 
     const auto started = Clock::now();
-    const std::vector<Result> results = replay_all(log, target, workdir, plan.states, jobs);
+    const std::vector<Result> results = replay_all(log, checker, workdir, plan.states, jobs);
     const auto elapsed = std::chrono::duration_cast<milliseconds>(Clock::now() - started).count();
 
     std::map<std::string, std::uint64_t> by_class{{"durability", 0}, {"atomicity", 0}, {"integrity", 0}, {"fs", 0}};
@@ -262,18 +267,15 @@ int explore(const fs::path& workdir, const ExploreOptions& options, const Target
         }
         if (r.violations.empty()) continue;
         ++violating;
-        const Violation& first = r.violations.front();
-        ++by_class.at(first.cls);
-        std::optional<std::uint64_t> id;
-        for (const Violation& v : r.violations)
-            if (v.cls == first.cls && v.id && (!id || *v.id < *id)) id = v.id;
-        if (!attribution) attribution.emplace(log, target, workdir, plan, results);
+        const Violation v = r.verdict();
+        ++by_class.at(v.cls);
+        if (!attribution) attribution.emplace(log, checker, workdir, plan, results);
         const Explanation why = attribution->explain(state);
-        lines << "violation class=" << first.cls << " id=" << (id ? std::to_string(*id) : "-") << " k=" << state.k
+        lines << "violation class=" << v.cls << " id=" << (v.id ? std::to_string(*v.id) : "-") << " k=" << state.k
               << " mark=" << log.last_mark_before(state.k) << " strategy=" << name(plan.jobs[i].strategy)
               << " state=" << describe(state) << " dropped=" << why.dropped << " torn=" << why.torn
               << " late=" << why.late << " sha256=" << r.sum.sha256 << " bytes=" << r.sum.bytes
-              << " detail=" << first.text << '\n';
+              << " detail=" << v.text << '\n';
     }
 
     const auto attribution_ms = std::chrono::duration_cast<milliseconds>(Clock::now() - attributing).count();
@@ -283,7 +285,7 @@ int explore(const fs::path& workdir, const ExploreOptions& options, const Target
         if (log.events()[k].kind == Event::Kind::flush_group) ++flushes;
 
     std::ostringstream out;
-    out << "powercut_report=1\nsector_size=" << log.sector_size() << "\nentries=" << log.entries().size()
+    out << "powercut_report=1\nfs=" << log.meta().fs << "\nfsck=" << (checker.fsck ? 1 : 0) << "\nsector_size=" << log.sector_size() << "\nentries=" << log.entries().size()
         << "\nflushes=" << flushes << "\nacks=" << log.acks_before(log.end_event()).size()
         << "\ncrash_points=" << plan.crash_points << "\ncandidates=" << plan.candidates
         << "\ncandidates.torn=" << plan.torn << "\nunique_images=" << plan.jobs.size()

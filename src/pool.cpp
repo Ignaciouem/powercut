@@ -133,11 +133,11 @@ private:
     Counter* counter_;
 };
 
-int work(const Log& log, const Target& target, const fs::path& workdir, const std::vector<State>& states,
+int work(const Log& log, const Checker& checker, const fs::path& workdir, const std::vector<State>& states,
          SharedCounter& next, const std::string& tag, int out) {
     try {
         enter_private_mount_namespace();  // our own, so our mounts die with us
-        Replayer replayer(log, target, workdir, tag);
+        Replayer replayer(log, checker, workdir, tag);
         for (std::uint64_t i; (i = next.claim(kChunk)) < states.size();)
             for (const auto end = std::min<std::uint64_t>(i + kChunk, states.size()); i < end; ++i)
                 send_result(out, i, replayer.replay(states[i]));
@@ -219,7 +219,7 @@ private:
 
 }  // namespace
 
-std::vector<Result> replay_all(const Log& log, const Target& target, const fs::path& workdir,
+std::vector<Result> replay_all(const Log& log, const Checker& checker, const fs::path& workdir,
                                const std::vector<State>& states, std::uint32_t jobs) {
     std::vector<Result> results(states.size());
     if (states.empty()) return results;
@@ -230,7 +230,7 @@ std::vector<Result> replay_all(const Log& log, const Target& target, const fs::p
     Workers workers(workdir);
     for (std::uint32_t i = 0; i < jobs; ++i)
         workers.spawn([&](int out) {
-            return work(log, target, workdir, states, next, "worker" + std::to_string(i), out);
+            return work(log, checker, workdir, states, next, "worker" + std::to_string(i), out);
         });
 
     std::size_t received = 0;
