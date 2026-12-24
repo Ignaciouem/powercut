@@ -67,7 +67,14 @@ public:
     };
 
     void write_to(const fs::path& path) const;  // new sparse file of the device's size
-    std::string sha256() const;
+
+    // SHA-256 of the first `bytes` bytes; everything after them is zero. Stopping at the last
+    // non-zero 4 KiB block matters: the free space behind it is most of the device.
+    struct Sum {
+        std::string sha256;
+        std::uint64_t bytes = 0;
+    };
+    Sum sum() const;
 
 private:
     void write_sector(const Entry& e, std::uint32_t offset);

@@ -41,7 +41,7 @@ Every calibration gate except G0 and G12 runs at sector sizes 512 and 4096.
 | G1 | `calibrate.replay_identity` | `capture.meta` matches the device; `materialize --full` equals `data.img`, compared by the test with `data.img` moved out of powercut's reach |
 | G2 | `calibrate.log_reject` | Each of 9 corruptions of a real capture exits 2 (7 in the log, including a write past the end of the device; 2 in `capture.meta`); the restored capture is accepted |
 | G3 | `calibrate.determinism` | Two `explore` runs over one capture, with `data.img` deleted, give the same `state_digest` |
-| G4 | `calibrate.repro` | `materialize --state` of 10 violations, spread over the report, matches their `sha256` |
+| G4 | `calibrate.repro` | `materialize --state` of 10 violations, spread over the report, matches their `sha256` over the first `bytes` bytes, and is all zero after them |
 | G5 | `calibrate.mini_wal_clean` | 0 violations |
 | G6 | `calibrate.mutant_no_fdatasync` | Caught: at least 1 durability violation, none starting at a rotation record |
 | G7 | `calibrate.mutant_no_dir_fsync` | Caught: at least 1 durability violation, all starting at a rotation record |

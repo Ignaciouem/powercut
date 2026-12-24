@@ -200,7 +200,7 @@ State descriptor, used in reports and accepted by `materialize`:
 - Pass 1 generates all candidates and keeps `H -> (max k, strategy, descriptor)`. Pass 2 replays each `H` once, using `A(max k)`.
 - Sound: recovery depends only on the image, and `A` grows with `k`. An id lost at any `k` is also missing at `max k`, and `(image, max k)` is itself a legal state.
 - A hash collision could only hide a state. At 10^6 states the 128-bit probability is about 10^-27.
-- SHA-256 is computed only for violating images, for the report.
+- SHA-256 is computed only for violating images, for the report. It covers the image up to its last non-zero 4 KiB block; the report gives that length as `bytes`, and the rest of the image is zero. The free space behind it is most of the device (about 52 of 64 MiB in calibration), and SHA-256 cannot skip it. Check with `head -c <bytes> <img> | sha256sum`.
 
 ## 6. Replay loop
 
@@ -214,7 +214,9 @@ Nothing is sent to a worker. The state list and parsed index are inherited copy-
 4. Run target `check` with a 30 s timeout; on timeout, kill its process group and reap it.
 5. Read `/sys/fs/ext4/loopN/errors_count`; unmount; wait for detach; delete the file.
 
-Full rewrite is chosen over `dm-snapshot`: the allocated part of a 64 MiB ext4 image is small, and a snapshot adds a dm create/remove per state. Revisit if images exceed 1 GiB. Throughput: 20 states/s per worker *(budget)*; measured with 4 workers in the Lima VM, 61 to 76 per worker when states pass, and 17 to 20 on the mutants where most states fail (below budget: each failing image is also SHA-256 hashed, and unmounts take 24 to 31 ms instead of 8 to 11).
+Full rewrite is chosen over `dm-snapshot`: the allocated part of a 64 MiB ext4 image is small, and a snapshot adds a dm create/remove per state. Revisit if images exceed 1 GiB. Throughput: 20 states/s per worker *(budget)*; measured with 4 workers in the Lima VM, 56 to 76 per worker when states pass and 43 to 47 on the mutants where most states fail.
+
+**Known cost: udev.** Waiting for detach is about half of the time per state. In about 20% of states udev still has the loop device open at unmount, so the detach waits for it, 39 ms on average. udevd handles the attach and detach events more slowly than explore produces them, so its queue grows during a run and it keeps one CPU busy for minutes afterwards.
 
 **Memory.** Before exploring, require free tmpfs of at least `(jobs + 1) * data_size_bytes` (320 MiB for 4 jobs), else exit 2. A full tmpfs would surface as ext4 I/O errors and look like an `fs` violation. Measured over 12 calibration captures: `data.img` 8 to 9 MiB, `log.img` 9 to 13 MiB allocated.
 
@@ -294,12 +296,12 @@ Text, one `key=value` per line, in this order; `complete=1` is last, so a trunca
 ```
 powercut_report=1
 sector_size= entries= flushes= acks= crash_points=          (flushes and acks: between begin and end)
-candidates= candidates.torn= unique_images= replayed= attribution_replays= capped= state_digest=
-jobs= explore_ms= avg_us.<phase>=                          (write, attach, mount, check, unmount)
+candidates= candidates.torn= unique_images= replayed= attribution_lookups= attribution_replays= attribution_ms= capped= state_digest=
+jobs= explore_ms= avg_us.<phase>=                          (write, attach, mount, check, umount, detach, free, hash)
 violations.total= violations.durability= violations.atomicity= violations.integrity= violations.fs=
 errors.checker=
 info.<key>.max=
-violation class= id= k= mark= strategy= state= dropped= torn= late= sha256= detail=<rest of line>
+violation class= id= k= mark= strategy= state= dropped= torn= late= sha256= bytes= detail=<rest of line>
 complete=1
 ```
 

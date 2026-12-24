@@ -1,6 +1,8 @@
 // Materializes one crash state, lets ext4 and the target recover it, and judges it (SPEC §6).
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -18,14 +20,15 @@ struct Violation {
     std::string text;
 };
 
+enum class Phase : std::size_t { write, attach, mount, check, umount, detach, free, hash };
+inline constexpr std::array<const char*, 8> kPhaseNames{"write",  "attach", "mount", "check",
+                                                        "umount", "detach", "free",  "hash"};
+
 struct Timings {  // microseconds
-    std::uint64_t write = 0, attach = 0, mount = 0, check = 0, unmount = 0;
+    std::array<std::uint64_t, kPhaseNames.size()> us{};
+    std::uint64_t& operator[](Phase p) { return us[static_cast<std::size_t>(p)]; }
     Timings& operator+=(const Timings& o) {
-        write += o.write;
-        attach += o.attach;
-        mount += o.mount;
-        check += o.check;
-        unmount += o.unmount;
+        for (std::size_t i = 0; i < us.size(); ++i) us[i] += o.us[i];
         return *this;
     }
 };
@@ -34,7 +37,7 @@ struct Result {
     std::uint32_t k_checked = 0;
     std::vector<Violation> violations;
     std::vector<std::pair<std::string, std::uint64_t>> info;
-    std::string sha256;  // of the image, only if there are violations
+    DurableImage::Sum sum;  // of the image, only if there are violations
     std::string error;   // non-empty: the check itself failed, so there is no verdict
     Timings timings;
 };

@@ -149,15 +149,19 @@ void DurableImage::write_to(const fs::path& path) const {
     flush();
 }
 
-std::string DurableImage::sha256() const {
+DurableImage::Sum DurableImage::sum() const {
     static constexpr std::array<std::uint8_t, kBlock> kZero{};
+    const auto length = [&](std::size_t b) { return std::min(kBlock, log_.data_size() - b * kBlock); };
+    std::size_t blocks = touched_.size();
+    while (blocks > 0 && (touched_[blocks - 1] == 0 || is_all_zero(data_ + (blocks - 1) * kBlock, length(blocks - 1))))
+        --blocks;
     Sha256 sha;
-    for (std::size_t b = 0; b < touched_.size(); ++b) {
-        const std::uint64_t at = b * kBlock;
-        const auto len = std::min(kBlock, log_.data_size() - at);
-        sha.update(touched_[b] != 0 ? data_ + at : kZero.data(), len);  // do not fault in untouched pages
+    std::uint64_t bytes = 0;
+    for (std::size_t b = 0; b < blocks; ++b) {
+        sha.update(touched_[b] != 0 ? data_ + b * kBlock : kZero.data(), length(b));  // do not fault in untouched pages
+        bytes += length(b);
     }
-    return sha.hex();
+    return {sha.hex(), bytes};
 }
 
 // --- Window --------------------------------------------------------------------------------

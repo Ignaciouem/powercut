@@ -82,10 +82,10 @@ void send_result(int fd, std::uint64_t index, const Result& r) {
         w.text(key);
         w.number(value);
     }
-    w.text(r.sha256);
+    w.text(r.sum.sha256);
+    w.number(r.sum.bytes);
     w.text(r.error);
-    for (const auto t : {r.timings.write, r.timings.attach, r.timings.mount, r.timings.check, r.timings.unmount})
-        w.number(t);
+    for (const auto t : r.timings.us) w.number(t);
     w.send(fd);
 }
 
@@ -106,10 +106,10 @@ Result receive_result(Reader& in) {
         const auto value = in.number();
         r.info.emplace_back(std::move(key), value);
     }
-    r.sha256 = in.text();
+    r.sum.sha256 = in.text();
+    r.sum.bytes = in.number();
     r.error = in.text();
-    for (auto* t : {&r.timings.write, &r.timings.attach, &r.timings.mount, &r.timings.check, &r.timings.unmount})
-        *t = in.number();
+    for (auto& t : r.timings.us) t = in.number();
     return r;
 }
 

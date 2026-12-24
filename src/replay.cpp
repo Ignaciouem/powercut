@@ -60,18 +60,21 @@ Result Replayer::replay(const State& state) {
         write_file(acked_, ids);
         acked_k_ = state.k;
     }
-    result.timings.write = watch.lap();
+    result.timings[Phase::write] = watch.lap();
 
     judge(result);
+    watch.lap();
     fs::remove(backing_);
-    if (!result.violations.empty()) result.sha256 = image_.sha256();
+    result.timings[Phase::free] = watch.lap();
+    if (!result.violations.empty()) result.sum = image_.sum();
+    result.timings[Phase::hash] = watch.lap();
     return result;
 }
 
 void Replayer::judge(Result& result) {
     Stopwatch watch;
     Loop loop = Loop::attach(backing_, log_.sector_size());
-    result.timings.attach = watch.lap();
+    result.timings[Phase::attach] = watch.lap();
     const auto damaged = [&](const std::string& text) {
         // A full tmpfs looks like a damaged filesystem. Do not blame ext4 for it.
         if (free_bytes(workdir_) < log_.data_size()) throw Error("out of space in " + workdir_.string());
@@ -85,16 +88,17 @@ void Replayer::judge(Result& result) {
         return;
     }
     loop.release_fd();  // the mount holds the device now
-    result.timings.mount = watch.lap();
+    result.timings[Phase::mount] = watch.lap();
 
     run_check(result);
-    result.timings.check = watch.lap();
+    result.timings[Phase::check] = watch.lap();
 
     const std::string errors = read_small_file("/sys/fs/ext4/" + loop.name() + "/errors_count");
     if (errors != "0\n") damaged("ext4 recorded errors: " + errors.substr(0, errors.find('\n')));
     mount.unmount();
+    result.timings[Phase::umount] = watch.lap();
     loop.detach();
-    result.timings.unmount = watch.lap();
+    result.timings[Phase::detach] = watch.lap();
 }
 
 void Replayer::run_check(Result& result) {

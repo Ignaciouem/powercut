@@ -92,7 +92,8 @@ public:
         for (std::size_t i = 0; i < results.size(); ++i) memo_.emplace(plan.jobs[i].hash, results[i]);
     }
 
-    std::uint64_t replays() const { return replays_; }
+    std::uint64_t lookups() const { return lookups_; }  // verdicts needed
+    std::uint64_t replays() const { return replays_; }  // of those, not already known
 
     Explanation explain(const State& state) {
         if (!window_ || image_.k() != state.k) {
@@ -109,6 +110,7 @@ public:
 private:
     // Does this image violate anything, judged by the acks known at the violation's k?
     bool fails(const Digest128& hash, const State& state) {
+        ++lookups_;
         auto it = memo_.find(hash);
         if (it == memo_.end() || it->second.k_checked < state.k) {
             ++replays_;
@@ -189,6 +191,7 @@ private:
     std::unordered_map<Digest128, Result, Digest128Hash> memo_;
     std::optional<Window> window_;
     std::vector<std::uint64_t> acked_;
+    std::uint64_t lookups_ = 0;
     std::uint64_t replays_ = 0;
 };
 
@@ -244,6 +247,7 @@ int explore(const fs::path& workdir, const ExploreOptions& options, const Target
     Timings timings;
     std::ostringstream lines;
     std::optional<Attribution> attribution;
+    const auto attributing = Clock::now();
     for (std::size_t i = 0; i < results.size(); ++i) {
         const Result& r = results[i];
         const State& state = plan.states[i];
@@ -265,8 +269,11 @@ int explore(const fs::path& workdir, const ExploreOptions& options, const Target
         lines << "violation class=" << first.cls << " id=" << (id ? std::to_string(*id) : "-") << " k=" << state.k
               << " mark=" << log.last_mark_before(state.k) << " strategy=" << name(plan.jobs[i].strategy)
               << " state=" << describe(state) << " dropped=" << why.dropped << " torn=" << why.torn
-              << " late=" << why.late << " sha256=" << r.sha256 << " detail=" << first.text << '\n';
+              << " late=" << why.late << " sha256=" << r.sum.sha256 << " bytes=" << r.sum.bytes
+              << " detail=" << first.text << '\n';
     }
+
+    const auto attribution_ms = std::chrono::duration_cast<milliseconds>(Clock::now() - attributing).count();
 
     std::uint64_t flushes = 0;
     for (std::uint32_t k = log.begin_event(); k < log.end_event(); ++k)
@@ -277,17 +284,13 @@ int explore(const fs::path& workdir, const ExploreOptions& options, const Target
         << "\nflushes=" << flushes << "\nacks=" << log.acks_before(log.end_event()).size()
         << "\ncrash_points=" << plan.crash_points << "\ncandidates=" << plan.candidates
         << "\ncandidates.torn=" << plan.torn << "\nunique_images=" << plan.jobs.size()
-        << "\nreplayed=" << results.size() << "\nattribution_replays=" << (attribution ? attribution->replays() : 0)
+        << "\nreplayed=" << results.size() << "\nattribution_lookups=" << (attribution ? attribution->lookups() : 0)
+        << "\nattribution_replays=" << (attribution ? attribution->replays() : 0)
+        << "\nattribution_ms=" << attribution_ms
         << "\ncapped=" << plan.capped << "\nstate_digest=" << state_digest(plan) << "\njobs=" << jobs
         << "\nexplore_ms=" << elapsed;
-    const auto average = [&](const char* phase, std::uint64_t total) {
-        out << "\navg_us." << phase << '=' << total / std::max<std::size_t>(results.size(), 1);
-    };
-    average("write", timings.write);
-    average("attach", timings.attach);
-    average("mount", timings.mount);
-    average("check", timings.check);
-    average("unmount", timings.unmount);
+    for (std::size_t i = 0; i < kPhaseNames.size(); ++i)
+        out << "\navg_us." << kPhaseNames[i] << '=' << timings.us[i] / std::max<std::size_t>(results.size(), 1);
     out << "\nviolations.total=" << violating;
     for (const char* cls : {"durability", "atomicity", "integrity", "fs"})
         out << "\nviolations." << cls << '=' << by_class.at(cls);

@@ -146,7 +146,7 @@ Report parse_report(const fs::path& path) {
         std::istringstream tokens(line.substr(10, detail - 10));
         for (std::string t; tokens >> t;) add(v, t);
         v["detail"] = line.substr(detail + 8);
-        for (const char* key : {"class", "id", "k", "mark", "strategy", "state", "dropped", "torn", "late", "sha256"})
+        for (const char* key : {"class", "id", "k", "mark", "strategy", "state", "dropped", "torn", "late", "sha256", "bytes"})
             require(v.contains(key), std::string("violation has no ") + key + ": " + line);
         rep.violations.push_back(std::move(v));
     }
@@ -334,6 +334,13 @@ void repro(const Context& c, const fs::path& tmp) {
         const fs::path img = tmp / "state.img";
         const auto r = powercut(c, "materialize", work, {"--state", v.at("state"), "--out", img.string()});
         require(r.code == 0, "materialize " + v.at("state") + " exited " + std::to_string(r.code) + "\n" + r.out);
+        // The report hashes the first `bytes` bytes and states that the rest is zero. Check both.
+        const auto bytes = std::strtoull(v.at("bytes").c_str(), nullptr, 10);
+        require(bytes > 0 && bytes <= fs::file_size(img), "impossible bytes=" + v.at("bytes"));
+        require(harness::run({"cmp", "-n", std::to_string(fs::file_size(img) - bytes), "-i",
+                              std::to_string(bytes) + ":0", img.string(), "/dev/zero"}).code == 0,
+                "state " + v.at("state") + " is not zero after byte " + v.at("bytes"));
+        fs::resize_file(img, bytes);
         const auto sum = harness::run({"sha256sum", img.string()});
         require(sum.code == 0 && v.at("sha256").size() == 64 && sum.out.starts_with(v.at("sha256")),
                 "state " + v.at("state") + " does not rebuild the reported image");
