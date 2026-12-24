@@ -204,6 +204,11 @@ void LogWritesDevice::require_still_logging() const {
         throw Error("dm-log-writes stopped logging (log device full or I/O error)");
 }
 
+void LogWritesDevice::flush() const {
+    // Read-only, because closing a writable descriptor makes udev probe the device.
+    if (::fsync(open_or_throw(path(), O_RDONLY).get()) != 0) fail_errno("flush " + path());
+}
+
 void LogWritesDevice::remove() {
     if (!std::exchange(active_, false)) return;
     run_tool({"dmsetup", "remove", "--retry", name_}, Wait::teardown);

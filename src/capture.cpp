@@ -66,6 +66,7 @@ void capture(const fs::path& workdir, std::uint32_t sector_size, const Target& t
     device.mark("end");
 
     mount.unmount();
+    device.flush();
     device.require_still_logging();
     device.remove();
     data.detach();

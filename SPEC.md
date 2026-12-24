@@ -82,8 +82,10 @@ Read rules: parse only after `dmsetup remove` returns (`nr_entries` is rewritten
 7. Mount at `<workdir>/mnt`: `noatime,commit=600`. The long commit interval removes jbd2's timer as a concurrent flusher (§3, A1).
 8. Run target `setup`; `syncfs`; mark `begin`.
 9. Run target `workload`; each ack inserts mark `ack_<id>`; on exit 0, mark `end`.
-10. Unmount, check `dmsetup status` has no `logging_disabled`, `dmsetup remove --retry` (udev may briefly hold the device), wait for both loops to detach.
+10. Unmount; `fsync` the dm device (below); check `dmsetup status` has no `logging_disabled`; `dmsetup remove --retry` (udev may briefly hold the device); wait for both loops to detach.
 11. Write `capture.meta` to a temporary name and rename it. It is last, so its presence means the capture is complete.
+
+**Why the `fsync` in step 10.** The target's destructor puts writes that were never flushed at the **head** of its logging queue (`list_splice_init(&unflushed_blocks, &logging_blocks)` in `log_writes_dtr`). If its thread still has entries queued, those writes are logged before entries that really came first: the log is rejected, or worse, accepted with the wrong order. Unmounting btrfs ends with such a write, the mirror superblock. The race hit about 1 in 2,000 captures. With the thread starved on purpose, 9 of 48 btrfs captures were rejected and 2 rebuilt a wrong image; with the `fsync`, 0 of 46. After it nothing is unflushed, so a capture never ends in a TAIL.
 
 **`capture.meta`.** The log does not record the size of the data device. One `key=value` per line:
 

@@ -64,6 +64,9 @@ public:
     std::string path() const { return "/dev/mapper/" + name_; }
     void mark(std::string_view label) const;
     void require_still_logging() const;
+    // Flushes the device, so that no write is left for the target's destructor to log. It would put
+    // such writes in front of whatever its thread has not logged yet (SPEC §2).
+    void flush() const;
     void remove();
 
 private:
