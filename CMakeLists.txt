@@ -1,0 +1,67 @@
+cmake_minimum_required(VERSION 3.25)
+project(powercut LANGUAGES CXX)
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "powercut requires Linux: limactl shell linux-lab -- make verify")
+endif()
+if(NOT CMAKE_GENERATOR MATCHES "Ninja")
+  message(FATAL_ERROR "Use Ninja: cmake -G Ninja -S . -B /tmp/powercut/build")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+add_compile_options(-Wall -Wextra -Werror)
+add_compile_definitions(_GNU_SOURCE _FILE_OFFSET_BITS=64)
+
+find_package(SQLite3 REQUIRED)
+
+# --- powercut: absent until the design is approved; calibration is RED meanwhile.
+file(GLOB POWERCUT_SOURCES CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/*.cpp")
+set(POWERCUT_BIN "${PROJECT_BINARY_DIR}/powercut")
+if(POWERCUT_SOURCES)
+  add_executable(powercut ${POWERCUT_SOURCES})
+else()
+  message(WARNING "src/ is empty: every powercut calibration gate will FAIL")
+endif()
+
+# --- Calibration targets
+add_executable(mini_wal targets/mini_wal.cpp)
+add_executable(sqlite_wal targets/sqlite_wal.cpp)
+target_link_libraries(sqlite_wal PRIVATE SQLite::SQLite3)
+
+# --- Harness
+add_executable(checker_selftest tests/checker_selftest.cpp)
+target_link_libraries(checker_selftest PRIVATE SQLite::SQLite3)
+add_executable(calibrate tests/calibrate.cpp)
+
+enable_testing()
+
+foreach(t mini_wal sqlite_wal)
+  add_test(NAME selftest.${t} COMMAND checker_selftest ${t} $<TARGET_FILE:${t}>)
+  set_tests_properties(selftest.${t} PROPERTIES LABELS selftest TIMEOUT 120)
+endforeach()
+
+# One gate at a time: each powercut runs its own pool of worker processes, and /tmp is a
+# 2 GiB tmpfs. RUN_SERIAL already excludes every other test; the lock names the resource.
+function(add_gate name gate sector)
+  add_test(NAME calibrate.${name}
+    COMMAND calibrate ${gate} ${POWERCUT_BIN}
+            $<TARGET_FILE:mini_wal> $<TARGET_FILE:sqlite_wal> ${sector})
+  set_tests_properties(calibrate.${name} PROPERTIES
+    LABELS calibration RUN_SERIAL TRUE RESOURCE_LOCK powercut_dm TIMEOUT 1800)
+endfunction()
+
+add_gate(preflight preflight 512)
+add_gate(teardown teardown 512)
+foreach(ss 512 4096)
+  foreach(gate
+      replay_identity log_reject determinism repro
+      mini_wal_clean mutant_no_fdatasync mutant_no_dir_fsync mutant_ack_before_sync
+      sqlite_full sqlite_normal)
+    add_gate(${gate}.${ss} ${gate} ${ss})
+  endforeach()
+endforeach()

@@ -1,0 +1,6 @@
+.DS_Store
+build/
+*.img
+powercut-review.*
+powercut-patch.diff
+powercut-review.txt
